@@ -14,6 +14,7 @@ from airflow.operators.python import PythonOperator
 from airflow.operators.bash import BashOperator
 from airflow.utils.dates import days_ago
 from airflow.utils.task_group import TaskGroup
+from airflow.utils.trigger_rule import TriggerRule
 from airflow.models import Variable
 
 # Import custom utilities
@@ -21,16 +22,37 @@ from utils.crypto_api import CryptoAPIClient
 from utils.mongodb_utils import MongoDBConnector
 from utils.s3_utils import S3Connector
 
+def send_failure_alert(context):
+    """
+    on_failure_callback: Airflow calls this with the task context when a task fails.
+    Integrate with email/Slack/PagerDuty here.
+    """
+    task_instance = context['task_instance']
+    dag_run = context.get('dag_run')
+
+    alert_message = f"""
+    Crypto Data Pipeline Failure Alert
+
+    DAG: {task_instance.dag_id}
+    Task: {task_instance.task_id}
+    Run: {dag_run.run_id if dag_run else 'n/a'}
+    Log URL: {task_instance.log_url}
+    """
+
+    print(f"ALERT: {alert_message}")
+
+
 # Default arguments for the DAG
 default_args = {
     'owner': 'crypto-pipeline',
     'depends_on_past': False,
     'start_date': days_ago(1),
-    'email_on_failure': True,
+    'email_on_failure': False,  # no SMTP configured; alerts go through send_failure_alert
     'email_on_retry': False,
     'retries': 3,
     'retry_delay': timedelta(minutes=5),
     'execution_timeout': timedelta(hours=1),
+    'on_failure_callback': send_failure_alert,
 }
 
 # DAG configuration
@@ -51,6 +73,10 @@ KAFKA_TOPIC_RAW = os.getenv('KAFKA_TOPIC_CRYPTO_RAW', 'crypto-raw-data')
 NIFI_BASE_URL = os.getenv('NIFI_BASE_URL', 'https://nifi:8443')
 NIFI_USERNAME = os.getenv('NIFI_USERNAME', 'nifi')
 NIFI_PASSWORD = os.getenv('NIFI_PASSWORD', 'nifipassword')
+NIFI_PG_ID = os.getenv('NIFI_PG_ID_CRYPTO', '')
+NIFI_ENABLED = bool(NIFI_PG_ID) and NIFI_PG_ID != 'your_process_group_id_here'
+# The batch layer (S3 + Athena) is optional so the pipeline runs locally without AWS
+S3_ENABLED = bool(os.getenv('AWS_S3_BUCKET_NAME'))
 
 @task
 def health_check():
@@ -204,9 +230,14 @@ def get_nifi_access_token():
     """
     import requests
     import urllib3
-    
+    from airflow.exceptions import AirflowSkipException
+
+    if not NIFI_ENABLED:
+        # Skipping here also skips trigger_nifi_flow downstream
+        raise AirflowSkipException("NIFI_PG_ID_CRYPTO not set; NiFi integration disabled")
+
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    
+
     try:
         response = requests.post(
             f"{NIFI_BASE_URL}/nifi-api/access/token",
@@ -237,13 +268,8 @@ def trigger_nifi_flow(token: str):
     
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     
-    # This would contain your actual NiFi Process Group ID
-    pg_id = os.getenv('NIFI_PG_ID_CRYPTO', 'your_process_group_id_here')
-    
-    if pg_id == 'your_process_group_id_here':
-        print("NiFi Process Group ID not configured, skipping NiFi trigger")
-        return {"status": "skipped", "reason": "no_pg_id"}
-    
+    pg_id = NIFI_PG_ID
+
     try:
         response = requests.put(
             f"{NIFI_BASE_URL}/nifi-api/flow/process-groups/{pg_id}",
@@ -298,6 +324,13 @@ def process_realtime_data(crypto_data: List[Dict[str, Any]]):
     
     mongo_client.close()
     print(f"Successfully processed {processed_count}/{len(crypto_data)} records to MongoDB")
+
+    # Fail loudly instead of reporting success while records were dropped
+    if processed_count < len(crypto_data):
+        raise Exception(
+            f"Only {processed_count}/{len(crypto_data)} records were written to MongoDB; "
+            "see the errors above (e.g. schema validation)"
+        )
     return processed_count
 
 @task
@@ -305,6 +338,12 @@ def process_batch_data(crypto_data: List[Dict[str, Any]]):
     """
     Process and store batch data in S3 for analytics
     """
+    from airflow.exceptions import AirflowSkipException
+
+    if not S3_ENABLED:
+        # Skipping here also skips update_athena_tables downstream
+        raise AirflowSkipException("AWS_S3_BUCKET_NAME not set; batch layer (S3/Athena) disabled")
+
     s3_client = S3Connector()
     
     try:
@@ -381,7 +420,7 @@ def update_athena_tables():
         print(f"Unexpected error updating Athena: {str(e)}")
         return None
 
-@task
+@task(trigger_rule=TriggerRule.NONE_FAILED)  # still runs when the batch layer is skipped
 def generate_pipeline_metrics(
     kafka_sent_count: int,
     mongodb_processed_count: int,
@@ -395,13 +434,17 @@ def generate_pipeline_metrics(
         'kafka_messages_sent': kafka_sent_count,
         'mongodb_records_processed': mongodb_processed_count,
         's3_records_uploaded': s3_batch_result.get('record_count', 0) if s3_batch_result else 0,
-        's3_upload_status': s3_batch_result.get('status', 'failed') if s3_batch_result else 'failed',
+        # This task only runs when nothing upstream failed, so no result means the batch layer was skipped
+        's3_upload_status': s3_batch_result.get('status', 'failed') if s3_batch_result else 'skipped',
         'pipeline_success_rate': 0.0
     }
-    
-    # Calculate success rate
+
+    # Calculate success rate over the sinks that are enabled
     total_attempts = kafka_sent_count
-    successful_operations = min(mongodb_processed_count, metrics['s3_records_uploaded'])
+    if s3_batch_result:
+        successful_operations = min(mongodb_processed_count, metrics['s3_records_uploaded'])
+    else:
+        successful_operations = mongodb_processed_count
     
     if total_attempts > 0:
         metrics['pipeline_success_rate'] = (successful_operations / total_attempts) * 100
@@ -454,73 +497,40 @@ def cleanup_old_data():
     
     return cleanup_results
 
-# Create task groups for better organization
-with TaskGroup("data_ingestion", dag=dag) as data_ingestion_group:
-    health_check_task = health_check()
-    fetch_data_task = fetch_crypto_data()
-    
-    health_check_task >> fetch_data_task
+# Build the task graph inside the DAG context so every task is attached to `dag`
+with dag:
+    with TaskGroup("data_ingestion") as data_ingestion_group:
+        health_check_task = health_check()
+        fetch_data_task = fetch_crypto_data()
 
-with TaskGroup("streaming_processing", dag=dag) as streaming_group:
-    kafka_task = send_to_kafka(fetch_data_task)
-    realtime_processing_task = process_realtime_data(fetch_data_task)
-    
-    kafka_task >> realtime_processing_task
+        health_check_task >> fetch_data_task
 
-with TaskGroup("batch_processing", dag=dag) as batch_group:
-    batch_processing_task = process_batch_data(fetch_data_task)
-    athena_update_task = update_athena_tables()
-    
-    batch_processing_task >> athena_update_task
+    with TaskGroup("streaming_processing") as streaming_group:
+        kafka_task = send_to_kafka(fetch_data_task)
+        realtime_processing_task = process_realtime_data(fetch_data_task)
 
-with TaskGroup("nifi_integration", dag=dag) as nifi_group:
-    nifi_token_task = get_nifi_access_token()
-    nifi_trigger_task = trigger_nifi_flow(nifi_token_task)
+        kafka_task >> realtime_processing_task
 
-with TaskGroup("monitoring_cleanup", dag=dag) as monitoring_group:
-    metrics_task = generate_pipeline_metrics(
-        kafka_task,
-        realtime_processing_task,
-        batch_processing_task
-    )
-    cleanup_task = cleanup_old_data()
-    
-    metrics_task >> cleanup_task
+    with TaskGroup("batch_processing") as batch_group:
+        batch_processing_task = process_batch_data(fetch_data_task)
+        athena_update_task = update_athena_tables()
 
-# Set up task dependencies
-data_ingestion_group >> [streaming_group, batch_group, nifi_group]
-[streaming_group, batch_group] >> monitoring_group
+        batch_processing_task >> athena_update_task
 
-# Add error handling and alerting
-@task
-def send_failure_alert(context):
-    """
-    Send alert when pipeline fails
-    """
-    import smtplib
-    from email.mime.text import MIMEText
-    
-    task_instance = context['task_instance']
-    dag_run = context['dag_run']
-    
-    alert_message = f"""
-    Crypto Data Pipeline Failure Alert
-    
-    DAG: {dag_run.dag_id}
-    Task: {task_instance.task_id}
-    Execution Date: {dag_run.execution_date}
-    Log URL: {task_instance.log_url}
-    
-    Please check the Airflow UI for more details.
-    """
-    
-    print(f"ALERT: {alert_message}")
-    
-    # Here you would integrate with your alerting system
-    # (email, Slack, PagerDuty, etc.)
-    
-    return alert_message
+    with TaskGroup("nifi_integration") as nifi_group:
+        nifi_token_task = get_nifi_access_token()
+        nifi_trigger_task = trigger_nifi_flow(nifi_token_task)
 
-# Apply failure callback to all tasks
-for task_id in dag.task_dict:
-    dag.task_dict[task_id].on_failure_callback = send_failure_alert
+    with TaskGroup("monitoring_cleanup") as monitoring_group:
+        metrics_task = generate_pipeline_metrics(
+            kafka_task,
+            realtime_processing_task,
+            batch_processing_task
+        )
+        cleanup_task = cleanup_old_data()
+
+        metrics_task >> cleanup_task
+
+    # Set up task dependencies
+    data_ingestion_group >> [streaming_group, batch_group, nifi_group]
+    [streaming_group, batch_group] >> monitoring_group

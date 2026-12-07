@@ -21,31 +21,5 @@ datasources:
     secureJsonData: {}
     version: 1
 
-  # MongoDB datasource using the MongoDB plugin
-  - name: MongoDB
-    type: grafana-mongodb-datasource
-    access: proxy
-    url: mongodb://crypto_user:crypto_password@mongodb:27017/crypto_db
-    database: crypto_db
-    editable: true
-    basicAuth: false
-    withCredentials: false
-    jsonData:
-      authType: "credentials"
-      defaultDatabase: "crypto_db"
-    secureJsonData:
-      username: "crypto_user"
-      password: "crypto_password"
-    version: 1
-
-  # SimpleJSON datasource for custom API endpoints
-  - name: Crypto API
-    type: simplejson
-    access: proxy
-    url: http://airflow-webserver:8080
-    editable: true
-    basicAuth: false
-    withCredentials: false
-    jsonData:
-      timeInterval: "30s"
-    version: 1
+  # MongoDB panels need a datasource Grafana OSS can use; the official MongoDB
+  # plugin is Enterprise-only. Pipeline metrics will move to Prometheus in step 2.

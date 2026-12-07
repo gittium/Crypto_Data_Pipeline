@@ -10,6 +10,30 @@ from datetime import datetime
 from typing import Dict, List, Optional, Any
 import logging
 
+# Numeric fields that must always be floats. The API returns whole numbers as
+# JSON integers (e.g. a BTC price of 46754), which would reach MongoDB as int32
+# and fail its schema validator, and give Parquet files inconsistent column types.
+FLOAT_FIELDS = (
+    'current_price_usd', 'market_cap_usd', 'total_volume_usd', 'fully_diluted_valuation',
+    'high_24h', 'low_24h', 'price_change_24h', 'price_change_percentage_24h',
+    'price_change_percentage_7d', 'price_change_percentage_30d',
+    'market_cap_change_24h', 'market_cap_change_percentage_24h',
+    'circulating_supply', 'total_supply', 'max_supply',
+    'ath', 'ath_change_percentage', 'atl', 'atl_change_percentage',
+    'distance_from_ath_percent',
+)
+
+
+def coerce_numeric_types(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Cast FLOAT_FIELDS and sparkline values to float, keeping None as None."""
+    for field in FLOAT_FIELDS:
+        if record.get(field) is not None:
+            record[field] = float(record[field])
+    if record.get('sparkline_7d'):
+        record['sparkline_7d'] = [float(p) for p in record['sparkline_7d'] if p is not None]
+    return record
+
+
 class CryptoAPIClient:
     """
     Client for fetching cryptocurrency data from multiple sources
@@ -135,11 +159,11 @@ class CryptoAPIClient:
             # Add additional calculated metrics
             if normalized_data['current_price_usd'] and normalized_data['ath']:
                 normalized_data['distance_from_ath_percent'] = (
-                    (normalized_data['ath'] - normalized_data['current_price_usd']) / 
+                    (normalized_data['ath'] - normalized_data['current_price_usd']) /
                     normalized_data['ath'] * 100
                 )
-            
-            return normalized_data
+
+            return coerce_numeric_types(normalized_data)
             
         except Exception as e:
             self.logger.error(f"Error normalizing data for {coin_id}: {str(e)}")
@@ -264,7 +288,7 @@ class CryptoAPIClient:
                     'data_source': 'coingecko_markets',
                     'fetch_timestamp': datetime.utcnow().isoformat(),
                 }
-                normalized_data.append(normalized_coin)
+                normalized_data.append(coerce_numeric_types(normalized_coin))
             
             return normalized_data
             
