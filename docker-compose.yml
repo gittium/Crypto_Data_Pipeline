@@ -195,6 +195,24 @@ services:
     networks:
       - crypto_network
 
+  # ----------------- STREAM CONSUMER (Kafka -> MongoDB) -----------------
+  stream-consumer:
+    build: ./stream_consumer
+    container_name: stream-consumer
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_CRYPTO_RAW: ${KAFKA_TOPIC_CRYPTO_RAW:-crypto-raw-data}
+      MONGODB_URI: mongodb://${MONGODB_USERNAME:-crypto_user}:${MONGODB_PASSWORD:-crypto_password}@mongodb:27017/crypto_db?authSource=crypto_db
+    # Prometheus scrapes its metrics at stream-consumer:8000 inside the network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
   # ----------------- MONGODB -----------------
   mongodb:
     image: mongo:7.0

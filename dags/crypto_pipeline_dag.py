@@ -1,6 +1,11 @@
 """
-Crypto Data Pipeline - Main Orchestration DAG
-Handles the complete flow: API → NiFi → Kafka → MongoDB/S3 → Athena
+Crypto Data Pipeline - main orchestration DAG (runs every 5 minutes)
+
+  CoinGecko /coins/markets, one call for all coins
+    -> bronze: the raw response, kept as-is in S3 (MinIO locally)
+    -> data quality checks; rejected records -> quarantine
+    -> speed layer: Kafka -> stream_consumer (separate service) -> MongoDB
+    -> batch layer: silver Parquet -> DuckDB -> gold hourly summary (Athena on AWS)
 """
 
 import os
@@ -283,8 +288,13 @@ def send_to_kafka(crypto_data: List[Dict[str, Any]]):
     
     producer.flush()
     producer.close()
-    
+
     print(f"Successfully sent {sent_count}/{len(crypto_data)} messages to Kafka")
+
+    # Kafka is the only way into MongoDB (via stream_consumer), so a dropped message is lost data.
+    # Failing makes Airflow retry; the consumer's upserts make re-sent messages harmless.
+    if sent_count < len(crypto_data):
+        raise Exception(f"Only {sent_count}/{len(crypto_data)} messages reached Kafka; see the errors above")
     return sent_count
 
 @task
@@ -355,47 +365,6 @@ def trigger_nifi_flow(token: str):
     except Exception as e:
         print(f"Error triggering NiFi flow: {str(e)}")
         return {"status": "error", "error": str(e)}
-
-@task
-def process_realtime_data(crypto_data: List[Dict[str, Any]]):
-    """
-    Process and store real-time data in MongoDB
-    """
-    mongo_client = MongoDBConnector()
-    
-    processed_count = 0
-    
-    for data in crypto_data:
-        try:
-            # Add processing timestamp
-            processed_data = {
-                **data,
-                'processed_timestamp': datetime.utcnow(),
-                'data_type': 'realtime',
-                'pipeline_stage': 'mongodb_storage'
-            }
-            
-            # Store in MongoDB
-            result = mongo_client.insert_crypto_data(processed_data)
-            
-            if result:
-                processed_count += 1
-                print(f"Stored {data.get('symbol', 'unknown')} in MongoDB")
-                
-        except Exception as e:
-            print(f"Error processing data for MongoDB: {str(e)}")
-            continue
-    
-    mongo_client.close()
-    print(f"Successfully processed {processed_count}/{len(crypto_data)} records to MongoDB")
-
-    # Fail loudly instead of reporting success while records were dropped
-    if processed_count < len(crypto_data):
-        raise Exception(
-            f"Only {processed_count}/{len(crypto_data)} records were written to MongoDB; "
-            "see the errors above (e.g. schema validation)"
-        )
-    return processed_count
 
 @task
 def process_batch_data(crypto_data: List[Dict[str, Any]], data_interval_end=None):
@@ -500,12 +469,12 @@ def update_athena_tables(data_interval_end=None):
 @task(trigger_rule=TriggerRule.NONE_FAILED)  # still runs when the batch layer is skipped
 def generate_pipeline_metrics(
     kafka_sent_count: int,
-    mongodb_processed_count: int,
     s3_batch_result: Dict[str, Any],
     dq_report: Dict[str, Any],
 ):
     """
-    Generate and log pipeline metrics
+    Generate and log pipeline metrics. MongoDB writes happen in stream_consumer,
+    which reports its own metrics to Prometheus.
     """
     metrics = {
         'pipeline_run_timestamp': datetime.utcnow().isoformat(),
@@ -513,22 +482,18 @@ def generate_pipeline_metrics(
         'records_valid': dq_report['records_valid'],
         'records_rejected': dq_report['records_rejected'],
         'kafka_messages_sent': kafka_sent_count,
-        'mongodb_records_processed': mongodb_processed_count,
         's3_records_uploaded': s3_batch_result.get('record_count', 0) if s3_batch_result else 0,
         # This task only runs when nothing upstream failed, so no result means the batch layer was skipped
         's3_upload_status': s3_batch_result.get('status', 'failed') if s3_batch_result else 'skipped',
         'pipeline_success_rate': 0.0
     }
 
-    # Calculate success rate over the sinks that are enabled
-    total_attempts = kafka_sent_count
+    # Share of valid records that reached every enabled sink
+    delivered = kafka_sent_count
     if s3_batch_result:
-        successful_operations = min(mongodb_processed_count, metrics['s3_records_uploaded'])
-    else:
-        successful_operations = mongodb_processed_count
-    
-    if total_attempts > 0:
-        metrics['pipeline_success_rate'] = (successful_operations / total_attempts) * 100
+        delivered = min(delivered, metrics['s3_records_uploaded'])
+    if metrics['records_valid'] > 0:
+        metrics['pipeline_success_rate'] = float(delivered / metrics['records_valid'] * 100)
     
     print("Pipeline Metrics:")
     for key, value in metrics.items():
@@ -588,10 +553,8 @@ with dag:
         health_check_task >> fetch_data_task
 
     with TaskGroup("streaming_processing") as streaming_group:
+        # stream_consumer (a separate service) reads the topic and upserts into MongoDB
         kafka_task = send_to_kafka(validated['records'])
-        realtime_processing_task = process_realtime_data(validated['records'])
-
-        kafka_task >> realtime_processing_task
 
     with TaskGroup("batch_processing") as batch_group:
         # Bronze depends only on the fetch, so the raw response is kept even if validation fails
@@ -609,7 +572,6 @@ with dag:
     with TaskGroup("monitoring_cleanup") as monitoring_group:
         metrics_task = generate_pipeline_metrics(
             kafka_task,
-            realtime_processing_task,
             batch_processing_task,
             validated['report'],
         )

@@ -7,6 +7,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # Airflow puts the dags folder on sys.path; do the same so `from utils import ...` works in tests
 sys.path.insert(0, str(REPO_ROOT / 'dags'))
+sys.path.insert(0, str(REPO_ROOT / 'stream_consumer'))
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 
