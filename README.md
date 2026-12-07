@@ -1,265 +1,239 @@
-# 🚀 Crypto Data Pipeline 
+# Crypto Data Pipeline
 
-A comprehensive real-time cryptocurrency data pipeline integrating **Apache Airflow**, **Apache NiFi**, **Kafka**, **MongoDB**, **S3**, and **Amazon Athena** for streaming analytics and business intelligence.
+[![CI](https://github.com/gittium/Crypto_Data_Pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/gittium/Crypto_Data_Pipeline/actions/workflows/ci.yml)
 
-## 🏗️ Architecture Overview
+An end-to-end data pipeline for crypto market data that runs entirely on your machine with Docker Compose: no cloud account or API key needed.
 
-![Preview](workflow_api_pipeline.jpg)
+Every 5 minutes, **Apache Airflow** fetches prices from the CoinGecko API, checks their quality, and sends them down two paths:
 
-### Data Flow
-1. **Data Ingestion**: CoinGecko/CoinAPI → Apache NiFi
-2. **Stream Processing**: Apache Kafka for real-time data distribution
-3. **Real-time Storage**: MongoDB for live dashboards and alerts
-4. **Analytics Storage**: Amazon S3 (Parquet format) for historical analysis
-5. **Query Engine**: Amazon Athena for SQL-based analytics
-6. **Orchestration**: Apache Airflow coordinates the entire pipeline
+- **Speed layer:** Kafka → a stream consumer → **MongoDB**, for the latest prices within seconds.
+- **Batch layer:** a data lake on **MinIO** (S3 API) with bronze, silver and gold layers. **DuckDB** builds the hourly summaries.
 
-## 🎯 Features
+Prometheus and Grafana show whether it's all healthy.
 
-### ✅ Core MVP Features
-- **Real-time crypto price streaming** (5-minute intervals)
-- **MongoDB storage** for real-time dashboards
-- **S3 data lake** with Parquet format for analytics
-- **Athena integration** for SQL queries
-- **Airflow orchestration** with error handling
-- **Kafka streaming** for scalable data distribution
-- **Docker containerization** for easy deployment
-- **Monitoring dashboards** with Grafana + Prometheus
+## Architecture
 
-### 🚀 Advanced Features
-- **NiFi integration** for complex data transformations
-- **Partitioned S3 storage** (year/month/day/hour)
-- **Automatic schema evolution** with AWS Glue
-- **Data retention policies** and cleanup
-- **Multiple crypto API sources** with failover
-- **Real-time alerting** for price movements
-- **Performance metrics** and monitoring
+```mermaid
+flowchart LR
+    API["CoinGecko API<br/>/coins/markets"]
+    FETCH["Airflow<br/>fetch"]
+    DQ{"data quality<br/>checks"}
+    KAFKA[["Kafka topic<br/>crypto-raw-data"]]
+    CONSUMER["stream_consumer"]
+    MONGO[("MongoDB")]
+    DUCK["DuckDB"]
 
-## 📋 Prerequisites
+    subgraph LAKE["MinIO bucket: crypto-data-lake"]
+        BRONZE[("bronze<br/>raw JSON")]
+        QUAR[("quarantine<br/>+ reasons")]
+        SILVER[("silver<br/>Parquet")]
+        GOLD[("gold<br/>hourly OHLC")]
+    end
 
-- **Docker & Docker Compose** (v20.10+)
-- **AWS Account** with S3 and Athena access
-- **CoinGecko API Key** (free tier available)
-- **8GB+ RAM** recommended for local development
+    API -->|"one call every 5 min"| FETCH
+    FETCH --> BRONZE
+    FETCH --> DQ
+    DQ -->|rejected| QUAR
+    DQ -->|valid| KAFKA
+    DQ -->|valid| SILVER
+    KAFKA --> CONSUMER -->|"idempotent upsert"| MONGO
+    SILVER --> DUCK --> GOLD
+```
 
-## 🚀 Quick Start
+Monitoring runs alongside: **Prometheus** collects metrics from Airflow (through a StatsD exporter), the stream consumer and a MongoDB exporter, and **Grafana** charts them.
 
-### 1. Clone and Setup
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| **Idempotent runs.** File names and keys come from the run's data interval, not the clock; MongoDB writes are upserts on `(symbol, snapshot_ts)`. | Retries and re-runs overwrite their own output instead of creating duplicates. You can replay the whole Kafka topic and the document count doesn't change (see [Try it](#try-it-replay-kafka-without-duplicates)). |
+| **Bronze / silver / gold layers.** | Bronze keeps the API response exactly as received, so later layers can be rebuilt. Silver holds validated, typed Parquet. Gold holds per-coin hourly open/high/low/close, rebuilt for the whole hour on each run. |
+| **Data quality gate with quarantine.** | Bad records are neither loaded nor silently dropped: they're stored with the reason they failed. If more than half a batch fails, the run fails straight away, without retries. |
+| **At-least-once delivery into MongoDB.** | The consumer commits its Kafka offset only after the write succeeds. Together with the upserts, a crash can't lose data or create duplicates. |
+| **Hive-style partitions** (`year=/month=/day=/hour=`). | DuckDB and Athena read only the folders a query needs. |
+| **Local first, S3 compatible.** | MinIO speaks the S3 API, so the same code runs against AWS S3 by changing settings ([see below](#running-against-aws)). |
+| **One bulk API call per run.** | One request for all coins instead of one per coin, which stays far inside CoinGecko's free rate limit. |
+
+## Tech stack
+
+| Part | Tool |
+|---|---|
+| Orchestration | Apache Airflow 2.8 (LocalExecutor, TaskFlow API) |
+| Streaming | Apache Kafka 3.4 (Confluent Platform 7.4 images), Python consumer service |
+| Operational store | MongoDB 7 |
+| Data lake | MinIO (S3 API), Parquet |
+| Transform and query | DuckDB |
+| Monitoring | Prometheus, StatsD exporter, MongoDB exporter, Grafana |
+| Quality and CI | pytest, ruff, GitHub Actions |
+
+## Quick start
+
+You need Docker with Compose 2.24 or newer, and about 8 GB of free RAM.
+
 ```bash
-git clone <repository-url>
-cd crypto-data-pipeline
-
-# Copy environment template
-cp .env.example .env
-
-# Edit environment variables
-nano .env
+git clone https://github.com/gittium/Crypto_Data_Pipeline.git
+cd Crypto_Data_Pipeline
+docker compose up -d
 ```
 
-### 2. Configure Environment Variables
-Update `.env` with your credentials:
+The first start takes a few minutes: it downloads images and installs Python packages. The DAG starts unpaused and runs every 5 minutes. To change settings (which coins, a CoinGecko API key, retention), copy `.env.example` to `.env` and edit it.
+
+| Service | URL | Login |
+|---|---|---|
+| Airflow | http://localhost:8080 | admin / admin |
+| Grafana | http://localhost:3000 | admin / admin |
+| MinIO console | http://localhost:9001 | minioadmin / minioadmin |
+| Kafka UI | http://localhost:8081 | none |
+| Prometheus | http://localhost:9090 | none |
+| MongoDB | mongodb://localhost:27017 | root / rootpassword |
+
+To stop: `docker compose down` keeps the data; `docker compose down -v` deletes it.
+
+## Query the lake with DuckDB
+
+With the [DuckDB CLI](https://duckdb.org/docs/installation/) installed, run this from the repository folder:
+
 ```bash
-# Required
-AWS_ACCESS_KEY_ID=your_aws_access_key
-AWS_SECRET_ACCESS_KEY=your_aws_secret_key
-AWS_S3_BUCKET_NAME=your-crypto-bucket
-COINGECKO_API_KEY=your_coingecko_key
-
-# Optional
-CRYPTO_SYMBOLS=bitcoin,ethereum,cardano,polkadot,chainlink
+duckdb -init sql/duckdb_minio.sql
 ```
 
-### 3. Start the Pipeline
-```bash
-# Start all services
-docker-compose up -d
+That connects to MinIO and creates two views: `prices` (silver) and `hourly_prices` (gold).
 
-# Check service status
-docker-compose ps
-
-# View logs
-docker-compose logs -f airflow-webserver
-```
-
-### 4. Access Interfaces
-- **Airflow UI**: http://localhost:8080 (admin/admin)
-- **NiFi UI**: https://localhost:8443 (nifi/nifipassword)
-- **Kafka UI**: http://localhost:8081
-- **Grafana**: http://localhost:3000 (admin/admin)
-- **MongoDB**: mongodb://localhost:27017
-
-### 5. Run AWS Setup
-```bash
-# Setup S3 bucket and Athena database
-docker-compose exec airflow-webserver python /opt/airflow/scripts/setup_aws.py
-```
-
-## 📊 Data Schema
-
-### Crypto Price Data
-```json
-{
-  "id": "bitcoin",
-  "symbol": "BTC",
-  "name": "Bitcoin",
-  "current_price_usd": 45000.00,
-  "market_cap_usd": 850000000000,
-  "total_volume_usd": 15000000000,
-  "price_change_percentage_24h": 2.5,
-  "market_cap_rank": 1,
-  "fetch_timestamp": "2025-01-15T10:30:00.000Z",
-  "data_source": "coingecko"
-}
-```
-
-
-
-## 📈 Monitoring
-
-### Grafana Dashboards
-1. **Real-time Crypto Prices**: Live price movements and market data
-2. **Pipeline Metrics**: Airflow task success rates, processing times
-3. **System Health**: Kafka lag, MongoDB performance, S3 upload status
-
-### Alerts
-- Price movement alerts (>10% change)
-- Pipeline failure notifications
-- Data freshness monitoring
-- System resource alerts
-
-## 🔍 Sample Analytics Queries
-
-### Top Price Movers (24h)
 ```sql
-SELECT symbol, name, current_price_usd, price_change_percentage_24h
-FROM crypto_analytics.crypto_data
-WHERE year = 2025 AND month = 1 AND day = 15
-ORDER BY ABS(price_change_percentage_24h) DESC
-LIMIT 10;
+SELECT symbol, hour_start, readings, open_price_usd, high_price_usd, low_price_usd,
+       close_price_usd, round(price_change_pct, 3) AS change_pct
+FROM hourly_prices
+ORDER BY hour_start DESC, symbol;
 ```
 
-### Market Cap Distribution
-```sql
-SELECT 
-  CASE 
-    WHEN market_cap_usd < 1000000000 THEN 'Small Cap'
-    WHEN market_cap_usd < 10000000000 THEN 'Mid Cap'
-    ELSE 'Large Cap'
-  END as market_cap_category,
-  COUNT(*) as coin_count,
-  SUM(market_cap_usd) as total_market_cap
-FROM crypto_analytics.crypto_data
-WHERE year = 2025 AND month = 1 AND day = 15
-GROUP BY 1;
+Part of the output from a real run:
+
+| symbol | hour_start | readings | open | high | low | close | change_pct |
+|---|---|---|---|---|---|---|---|
+| BTC | 2026-12-07 16:00 | 9 | 47524.0 | 47524.0 | 47325.0 | 47456.0 | -0.143 |
+| ETH | 2026-12-07 16:00 | 9 | 1457.5 | 1457.5 | 1447.36 | 1447.63 | -0.677 |
+
+## Data model
+
+```
+crypto-data-lake/
+├── bronze/coingecko_markets/year=2026/month=12/day=7/hour=16/markets_20261207_163500.json
+├── silver/crypto_prices/year=2026/month=12/day=7/hour=16/prices_20261207_163500.parquet
+├── gold/hourly_prices/year=2026/month=12/day=7/hour=16/hourly_prices.parquet
+└── quarantine/crypto_prices/year=.../rejected_<snapshot>.json   (only when records fail checks)
 ```
 
-### Price Volatility Analysis
-```sql
-SELECT symbol,
-       AVG(current_price_usd) as avg_price,
-       STDDEV(current_price_usd) as price_volatility,
-       (STDDEV(current_price_usd) / AVG(current_price_usd)) * 100 as volatility_percent
-FROM crypto_analytics.crypto_data
-WHERE year = 2025 AND month = 1 AND day >= 14
-GROUP BY symbol
-ORDER BY volatility_percent DESC;
-```
+- **Silver:** one row per coin per run, including price, market cap, volume, supply, 24h high/low, 1h/24h/7d/30d change and a 7-day sparkline. `snapshot_ts` identifies the run.
+- **Gold:** one row per coin per hour, with `readings`, `open/high/low/close/avg_price_usd`, `avg_volume_usd`, `market_cap_usd` and `price_change_pct`.
+- **MongoDB:** `crypto_db.crypto_prices` holds one document per coin per run, with a unique index on `(symbol, snapshot_ts)`.
 
-## 🛠️ Development
+## Data quality
 
-### Local Development
+`validate_crypto_data` checks every record (rules in [`dags/utils/data_quality.py`](dags/utils/data_quality.py)):
+
+- the required fields are present
+- the price is above 0
+- market cap, volume and supply are not negative
+- the 24h high is not below the 24h low
+- `last_updated` is less than an hour older than the snapshot
+- no symbol appears twice in one batch
+
+Coins the API didn't return are logged as warnings.
+
+- Rejected records are written to `quarantine/` with their reasons and counted in Grafana.
+- If more than `DQ_MAX_REJECT_RATIO` (default 50%) of a batch is rejected, the run fails without retries, because retrying would check the same data again.
+
+## Monitoring
+
+The Grafana home dashboard (http://localhost:3000) reads everything from Prometheus:
+
+- **Pipeline health:** data freshness, successful runs, failed tasks, rejected records.
+- **Data flow:** valid, rejected and written records per run; consumer lag.
+- **Airflow:** run duration, and average duration per task.
+- **Storage:** MongoDB documents and operations per second.
+
+The metrics come from three places:
+
+- **Airflow:** sends StatsD metrics, which `monitoring/statsd/statsd_mapping.yml` maps to labeled Prometheus metrics.
+- **The DAG:** counts its records as `crypto_pipeline_*_total`.
+- **The stream consumer:** serves its own metrics (messages, writes, lag, freshness).
+
+## Try it: replay Kafka without duplicates
+
+Rewind the consumer to the start of the topic. It re-reads every message, and MongoDB ends up with the same number of documents:
+
 ```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Run tests
-pytest tests/
-
-# Format code
-black dags/ scripts/ kafka/
-
-# Lint code
-flake8 dags/ scripts/ kafka/
+docker stop stream-consumer
+docker exec kafka kafka-consumer-groups --bootstrap-server localhost:9092 --group crypto-mongo-writer --topic crypto-raw-data --reset-offsets --to-earliest --execute
+docker start stream-consumer
+docker logs stream-consumer --tail 3
 ```
 
-### Adding New Data Sources
-1. Update `crypto_api.py` with new API client
-2. Modify DAG to include new data source
-3. Update MongoDB and S3 schemas if needed
-4. Add new Athena views for the data
+The log shows `Upserted N records`, and in Prometheus `crypto_consumer_mongo_writes_total` counts the replayed records as `updated`, not `inserted`.
 
-### Custom Transformations
-1. Create new processor in `dags/utils/`
-2. Add transformation task to DAG
-3. Update Kafka topics if needed
-4. Test with sample data
+## Running the tests
 
+The tests run inside the same Airflow image as the stack. That covers the unit tests, plus a DAG integrity test that checks the DAG imports cleanly and how its tasks connect:
 
-
-## 🔧 Troubleshooting
-
-### Common Issues
-
-#### 1. Services Not Starting
 ```bash
-# Check service logs
-docker-compose logs <service-name>
-
-# Restart specific service
-docker-compose restart <service-name>
-
-# Check resource usage
-docker stats
+docker run --rm -v "${PWD}:/repo:ro" -w /repo -e PYTHONDONTWRITEBYTECODE=1 apache/airflow:2.8.1-python3.10 bash -c "pip install --user -q -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider tests"
 ```
 
-#### 2. Kafka Connection Issues
+The command works in bash (Linux, macOS, WSL) and in PowerShell.
+
+The unit tests cover:
+
+- API parsing, against a saved real CoinGecko response
+- the data quality rules
+- the gold SQL, on local Parquet files with DuckDB
+- the consumer's upserts
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pull requests and on pushes to `main`. It runs these tests and `ruff`, validates the Compose, Prometheus and Grafana configuration, and builds the consumer image.
+
+## Running against AWS
+
+Set these in `.env`:
+
+- `AWS_S3_ENDPOINT_URL=` (empty)
+- your AWS keys, `AWS_S3_BUCKET_NAME` and the `ATHENA_*` settings
+
+Then create the bucket, the Athena database and the table once:
+
 ```bash
-# Check Kafka topics
-docker-compose exec kafka kafka-topics --list --bootstrap-server localhost:9092
-
-# Create topics manually
-docker-compose exec kafka kafka-topics --create --topic crypto-raw-data --partitions 3 --replication-factor 1 --bootstrap-server localhost:9092
+docker exec airflow-webserver python /opt/airflow/scripts/setup_aws.py
 ```
 
-#### 3. MongoDB Connection Problems
-```bash
-# Connect to MongoDB
-docker-compose exec mongodb mongosh
+After that, the `update_athena_tables` task registers the partition each run writes. Neither CI nor the local stack tests this AWS path.
 
-# Check database status
-use crypto_db
-db.stats()
+## Optional components
+
+- **NiFi:** run `docker compose --profile nifi up -d`, then set `NIFI_PG_ID_CRYPTO` to have the DAG start a NiFi process group. The NiFi tasks are skipped otherwise.
+- **Extras:** `docker compose --profile extras up -d` adds node-exporter, cAdvisor and sample Postgres and MySQL source databases.
+
+## Project structure
+
+```
+dags/
+  crypto_pipeline_dag.py   the DAG: fetch -> validate -> Kafka / bronze / silver -> gold
+  utils/
+    crypto_api.py          CoinGecko client and record normalization
+    data_quality.py        validation rules
+    lake.py                bucket layout and the DuckDB hourly summary
+    s3_utils.py            S3 / MinIO access
+    mongodb_utils.py       MongoDB access (metrics, cleanup)
+stream_consumer/           Kafka -> MongoDB service (own Docker image)
+sql/duckdb_minio.sql       DuckDB CLI setup for querying the lake
+monitoring/                Prometheus, StatsD mapping, Grafana provisioning and dashboard
+scripts/                   MongoDB init, bucket creation, AWS setup
+requirements.txt           packages the Airflow containers add to the official image
+requirements-dev.txt       plus the test tools
+tests/                     unit tests and the DAG integrity test
 ```
 
-#### 4. AWS Permissions Issues
-```bash
-# Test AWS credentials
-aws sts get-caller-identity
+## Limitations
 
-# Test S3 access
-aws s3 ls s3://your-bucket-name
-
-# Test Athena access
-aws athena list-databases --catalog-name AwsDataCatalog
-```
-
-#### 5. Airflow DAG Issues
-```bash
-# Check DAG status
-docker-compose exec airflow-webserver airflow dags list
-
-# Test DAG parsing
-docker-compose exec airflow-webserver airflow dags test crypto_data_pipeline 2025-01-15
-```
-
-### Data Privacy
-- Encrypt data at rest in S3
-- Use VPC endpoints for AWS services
-- Implement data masking for sensitive fields
-
-
-
-## 📝 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
+- **Snapshots, not history.** Prices are snapshots every 5 minutes from a free API. Re-running an old interval fetches *current* prices: storage stays idempotent, but it's not a historical backfill.
+- **Single node.** Everything runs on one node: one Kafka broker, and Airflow on the LocalExecutor.
+- **Packages install at container start.** The Airflow containers install their extra Python packages (`requirements.txt`) each time they start. That's fine locally; production would bake them into a custom image.
+- **Old Airflow and Python.** Airflow 2.8 and Python 3.10 are both past end of life. Moving to Airflow 3 is the natural next step.
+- **Third-party MinIO image.** MinIO stopped publishing community Docker images, so the stack uses Chainguard's build (`cgr.dev/chainguard/minio`). Any S3-compatible store would work, because the code only uses the S3 API.
