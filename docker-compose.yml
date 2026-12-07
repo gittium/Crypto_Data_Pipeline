@@ -147,7 +147,10 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
     volumes:
-      - zookeeper_data:/var/lib/zookeeper
+      # The image keeps its state in these two folders; a volume on the parent folder doesn't
+      # cover them, so ZooKeeper forgot the cluster on `docker compose down` and Kafka wouldn't start
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
     networks:
       - crypto_network
     healthcheck:
@@ -410,6 +413,7 @@ volumes:
   mongodb_data:
   kafka_data:
   zookeeper_data:
+  zookeeper_log:
   prometheus_data:
   grafana_data:
   minio_data:
