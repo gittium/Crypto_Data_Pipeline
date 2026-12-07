@@ -555,3 +555,5 @@ migrations/output/
 # ============================================================================
 # END OF GITIGNORE
 # ============================================================================
+# Query files for the DuckDB CLI belong to the project (the *.sql rule above is meant for database dumps)
+!sql/*.sql

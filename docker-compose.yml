@@ -17,7 +17,8 @@ x-airflow-common:
     - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=True
     - AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK=True
     # Installed at container start by the official image (quick-start only; bake a custom image for production)
-    - _PIP_ADDITIONAL_REQUIREMENTS=pymongo==4.6.1 kafka-python==2.0.2 pyarrow
+    # duckdb 1.5.x is the newest line that supports this image's Python 3.10
+    - _PIP_ADDITIONAL_REQUIREMENTS=pymongo==4.6.1 kafka-python==2.0.2 pyarrow duckdb==1.5.6
     # Object storage: local MinIO by default. For real AWS S3, set AWS_S3_ENDPOINT_URL to empty in .env
     - AWS_S3_ENDPOINT_URL=${AWS_S3_ENDPOINT_URL-http://minio:9000}
     - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}

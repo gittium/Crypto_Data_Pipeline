@@ -139,10 +139,14 @@ def health_check():
     return services_status
 
 @task
-def fetch_crypto_data():
+def fetch_crypto_data(data_interval_end=None):
     """
     Fetch cryptocurrency data from multiple APIs
     """
+    from utils import lake
+
+    # The run's data interval end identifies this snapshot in every sink, so re-runs are idempotent
+    snapshot_ts = lake.to_utc_naive(data_interval_end).isoformat()
     crypto_client = CryptoAPIClient()
     
     # Get list of cryptocurrencies to fetch
@@ -155,6 +159,7 @@ def fetch_crypto_data():
             # Fetch from CoinGecko
             data = crypto_client.get_coin_data(symbol.strip())
             if data:
+                data['snapshot_ts'] = snapshot_ts
                 all_crypto_data.append(data)
                 print(f"Successfully fetched data for {symbol}")
             else:
@@ -336,75 +341,84 @@ def process_realtime_data(crypto_data: List[Dict[str, Any]]):
     return processed_count
 
 @task
-def process_batch_data(crypto_data: List[Dict[str, Any]]):
+def process_batch_data(crypto_data: List[Dict[str, Any]], data_interval_end=None):
     """
-    Process and store batch data in S3 for analytics
+    Silver layer: store this run's records in S3 as one Parquet file.
+    The file name comes from the run's data interval, so a retry or re-run
+    overwrites its own file instead of adding a duplicate.
     """
     from airflow.exceptions import AirflowSkipException
+    from utils import lake
 
     if not S3_ENABLED:
-        # Skipping here also skips update_athena_tables downstream
+        # Skipping here also skips the gold and Athena tasks downstream
         raise AirflowSkipException("AWS_S3_BUCKET_NAME not set; batch layer (S3/Athena) disabled")
 
-    s3_client = S3Connector()
-    
-    try:
-        # Add batch processing metadata
-        batch_data = []
-        current_time = datetime.utcnow()
-        
-        for data in crypto_data:
-            processed_data = {
-                **data,
-                'batch_timestamp': current_time.isoformat(),
-                'data_type': 'batch',
-                'pipeline_stage': 's3_storage',
-                'partition_date': current_time.strftime('%Y-%m-%d'),
-                'partition_hour': current_time.strftime('%H')
-            }
-            batch_data.append(processed_data)
-        
-        # Store in S3 as Parquet
-        s3_key = f"crypto-data/year={current_time.year}/month={current_time.month}/day={current_time.day}/hour={current_time.hour}/crypto_data_{current_time.strftime('%Y%m%d_%H%M%S')}.parquet"
-        
-        result = s3_client.upload_parquet_data(batch_data, s3_key)
-        
-        if result:
-            print(f"Successfully uploaded {len(batch_data)} records to S3: {s3_key}")
-            return {"status": "success", "s3_key": s3_key, "record_count": len(batch_data)}
-        else:
-            raise Exception("Failed to upload data to S3")
-            
-    except Exception as e:
-        print(f"Error processing batch data: {str(e)}")
-        raise
+    snapshot_ts = lake.to_utc_naive(data_interval_end)
+    s3_key = lake.silver_prices_key(snapshot_ts)
+
+    batch_timestamp = datetime.utcnow().isoformat()
+    batch_data = [
+        {**data, 'batch_timestamp': batch_timestamp, 'data_type': 'batch', 'pipeline_stage': 's3_storage'}
+        for data in crypto_data
+    ]
+
+    if not S3Connector().upload_parquet_data(batch_data, s3_key):
+        raise Exception(f"Failed to upload {s3_key} to S3; see the errors above")
+
+    print(f"Uploaded {len(batch_data)} records to S3: {s3_key}")
+    return {"status": "success", "s3_key": s3_key, "record_count": len(batch_data)}
 
 @task
-def update_athena_tables():
+def build_hourly_summary(data_interval_end=None):
+    """
+    Gold layer: rebuild this hour's per-coin summary (open, high, low, close, average)
+    from all of the hour's silver files with DuckDB, overwriting hourly_prices.parquet.
+    Rebuilding the whole hour on every run keeps the result correct after retries.
+    """
+    from utils import lake
+
+    snapshot_ts = lake.to_utc_naive(data_interval_end)
+    bucket = os.getenv('AWS_S3_BUCKET_NAME')
+    source = f"s3://{bucket}/{lake.SILVER_PRICES_PREFIX}/{lake.partition_path(snapshot_ts)}/*.parquet"
+    target_key = lake.gold_hourly_key(snapshot_ts)
+
+    con = lake.duckdb_connection()
+    try:
+        rows = lake.write_hourly_summary(con, source, f"s3://{bucket}/{target_key}")
+    finally:
+        con.close()
+
+    print(f"Wrote {rows} hourly summary rows to s3://{bucket}/{target_key}")
+    return {"status": "success", "s3_key": target_key, "row_count": rows}
+
+@task
+def update_athena_tables(data_interval_end=None):
     """
     Update Athena table partitions for new data
     """
     import boto3
     from botocore.exceptions import ClientError
     from airflow.exceptions import AirflowSkipException
+    from utils import lake
 
     if not ATHENA_ENABLED:
         raise AirflowSkipException("Athena needs real AWS S3; with local S3 (MinIO), query the Parquet files with DuckDB")
 
     try:
         athena_client = boto3.client('athena')
-        
-        # Update partitions
-        current_time = datetime.utcnow()
-        partition_location = f"s3://{os.getenv('AWS_S3_BUCKET_NAME')}/crypto-data/year={current_time.year}/month={current_time.month}/day={current_time.day}/hour={current_time.hour}/"
-        
+
+        # Register the partition this run wrote to
+        snapshot_ts = lake.to_utc_naive(data_interval_end)
+        partition_location = f"s3://{os.getenv('AWS_S3_BUCKET_NAME')}/{lake.SILVER_PRICES_PREFIX}/{lake.partition_path(snapshot_ts)}/"
+
         query = f"""
-        ALTER TABLE {os.getenv('ATHENA_DATABASE')}.crypto_data 
+        ALTER TABLE {os.getenv('ATHENA_DATABASE')}.crypto_data
         ADD IF NOT EXISTS PARTITION (
-            year={current_time.year},
-            month={current_time.month},
-            day={current_time.day},
-            hour={current_time.hour}
+            year={snapshot_ts.year},
+            month={snapshot_ts.month},
+            day={snapshot_ts.day},
+            hour={snapshot_ts.hour}
         ) LOCATION '{partition_location}'
         """
         
@@ -519,9 +533,10 @@ with dag:
 
     with TaskGroup("batch_processing") as batch_group:
         batch_processing_task = process_batch_data(fetch_data_task)
+        hourly_summary_task = build_hourly_summary()
         athena_update_task = update_athena_tables()
 
-        batch_processing_task >> athena_update_task
+        batch_processing_task >> [hourly_summary_task, athena_update_task]
 
     with TaskGroup("nifi_integration") as nifi_group:
         nifi_token_task = get_nifi_access_token()

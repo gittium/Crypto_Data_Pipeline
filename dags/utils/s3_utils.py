@@ -27,8 +27,8 @@ class S3Connector:
         # Set for local S3-compatible storage (MinIO), e.g. http://minio:9000; empty means real AWS S3
         self.endpoint_url = os.getenv('AWS_S3_ENDPOINT_URL') or None
         self.bucket_name = os.getenv('AWS_S3_BUCKET_NAME')
-        self.raw_prefix = os.getenv('AWS_S3_RAW_PREFIX', 'raw-data/')
-        self.processed_prefix = os.getenv('AWS_S3_PROCESSED_PREFIX', 'processed-data/')
+        self.raw_prefix = os.getenv('AWS_S3_RAW_PREFIX', 'bronze/')
+        self.processed_prefix = os.getenv('AWS_S3_PROCESSED_PREFIX', 'silver/')
         
         # Setup logging
         self.logger = logging.getLogger(__name__)
@@ -117,7 +117,7 @@ class S3Connector:
             df = pd.DataFrame(data)
             
             # Handle timestamp columns
-            timestamp_columns = ['fetch_timestamp', 'batch_timestamp', 'last_updated', 'ath_date', 'atl_date']
+            timestamp_columns = ['snapshot_ts', 'fetch_timestamp', 'batch_timestamp', 'last_updated', 'ath_date', 'atl_date']
             for col in timestamp_columns:
                 if col in df.columns:
                     df[col] = pd.to_datetime(df[col], errors='coerce')
@@ -296,13 +296,13 @@ class S3Connector:
                 symbol string,
                 name string,
                 current_price_usd double,
-                market_cap_usd bigint,
-                total_volume_usd bigint,
+                market_cap_usd double,
+                total_volume_usd double,
                 price_change_24h double,
                 price_change_percentage_24h double,
                 price_change_percentage_7d double,
                 price_change_percentage_30d double,
-                market_cap_rank int,
+                market_cap_rank bigint,
                 circulating_supply double,
                 total_supply double,
                 max_supply double,
@@ -311,6 +311,7 @@ class S3Connector:
                 atl double,
                 atl_date timestamp,
                 last_updated timestamp,
+                snapshot_ts timestamp,
                 fetch_timestamp timestamp,
                 batch_timestamp timestamp,
                 data_source string,
@@ -324,7 +325,7 @@ class S3Connector:
                 hour int
             )
             STORED AS PARQUET
-            LOCATION 's3://{self.bucket_name}/crypto-data/'
+            LOCATION 's3://{self.bucket_name}/silver/crypto_prices/'
             TBLPROPERTIES (
                 'projection.enabled'='true',
                 'projection.year.type'='integer',
@@ -339,7 +340,7 @@ class S3Connector:
                 'projection.month.format'='M',
                 'projection.day.format'='d',
                 'projection.hour.format'='H',
-                'storage.location.template'='s3://{self.bucket_name}/crypto-data/year=${{year}}/month=${{month}}/day=${{day}}/hour=${{hour}}/'
+                'storage.location.template'='s3://{self.bucket_name}/silver/crypto_prices/year=${{year}}/month=${{month}}/day=${{day}}/hour=${{hour}}/'
             )
             """
             
