@@ -5,21 +5,17 @@ deleteDatasources:
   - name: Prometheus
 
 datasources:
-  # Prometheus for system metrics
+  # Every dashboard panel reads from Prometheus. Pipeline, Airflow, stream consumer and
+  # MongoDB metrics all end up there (Grafana OSS has no MongoDB datasource).
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
-    editable: true
-    basicAuth: false
-    withCredentials: false
+    editable: false
     jsonData:
-      timeInterval: "5s"
+      timeInterval: "15s"
       queryTimeout: "60s"
       httpMethod: "POST"
-    secureJsonData: {}
     version: 1
-
-  # MongoDB panels need a datasource Grafana OSS can use; the official MongoDB
-  # plugin is Enterprise-only. Pipeline metrics will move to Prometheus in step 2.

@@ -13,6 +13,11 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
 
+  # Airflow (via StatsD): run and task durations, task results, pipeline record counters
+  - job_name: 'airflow'
+    static_configs:
+      - targets: ['statsd-exporter:9102']
+
   # Kafka -> MongoDB consumer: messages, writes, lag, freshness
   - job_name: 'stream-consumer'
     static_configs:
@@ -41,7 +46,5 @@ scrape_configs:
       - targets: ['cadvisor:8080']
     scrape_interval: 30s
 
-  # Not scraped yet:
-  # - Airflow has no native Prometheus endpoint (needs a StatsD exporter).
-  # - Kafka port 9101 is JMX, not Prometheus format (needs a JMX exporter).
-  # Pipeline metrics will be exposed for Prometheus in step 2.
+  # Not scraped: Kafka port 9101 is JMX, not Prometheus format (would need a JMX exporter).
+  # Consumer lag is covered by the stream-consumer job.

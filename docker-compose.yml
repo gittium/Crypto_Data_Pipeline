@@ -16,6 +16,11 @@ x-airflow-common:
     - AIRFLOW__API__AUTH_BACKENDS=airflow.api.auth.backend.basic_auth
     - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=True
     - AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK=True
+    # Airflow metrics (run and task durations, failures, pipeline counters) -> statsd-exporter -> Prometheus
+    - AIRFLOW__METRICS__STATSD_ON=True
+    - AIRFLOW__METRICS__STATSD_HOST=statsd-exporter
+    - AIRFLOW__METRICS__STATSD_PORT=9125
+    - AIRFLOW__METRICS__STATSD_PREFIX=airflow
     # Installed at container start by the official image (quick-start only; bake a custom image for production)
     # duckdb 1.5.x is the newest line that supports this image's Python 3.10
     - _PIP_ADDITIONAL_REQUIREMENTS=pymongo==4.6.1 kafka-python==2.0.2 pyarrow duckdb==1.5.6
@@ -248,6 +253,8 @@ services:
       - '--mongodb.uri=mongodb://exporter:exporter_password@mongodb:27017/admin'
       - '--collect-all'
       - '--compatible-mode'
+      # Per-collection stats (document count etc.) for the collections the dashboard shows
+      - '--mongodb.collstats-colls=crypto_db.crypto_prices'
 
   # ----------------- OBJECT STORAGE (local S3) -----------------
   # The official minio/minio image is no longer published (MinIO's community edition went
@@ -268,6 +275,16 @@ services:
       - crypto_network
 
   # ----------------- MONITORING -----------------
+  # Receives Airflow's StatsD metrics and serves them to Prometheus on :9102
+  statsd-exporter:
+    image: prom/statsd-exporter:v0.31.0
+    container_name: statsd-exporter
+    command: ['--statsd.mapping-config=/etc/statsd/statsd_mapping.yml']
+    volumes:
+      - ./monitoring/statsd/statsd_mapping.yml:/etc/statsd/statsd_mapping.yml:ro
+    networks:
+      - crypto_network
+
   prometheus:
     image: prom/prometheus:v2.45.0
     container_name: prometheus
@@ -296,16 +313,16 @@ services:
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_SECURITY_ADMIN_USER=admin
-      - GF_INSTALL_PLUGINS=grafana-clock-panel
-      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/crypto-pipeline-dashboard.json
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/crypto-pipeline-dashboard.json
       - GF_ANALYTICS_REPORTING_ENABLED=false
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
     ports:
       - "3000:3000"
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
-      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      # datasources/ and dashboards/ (the provider config) are provisioned at startup
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
     networks:
       - crypto_network
     depends_on:

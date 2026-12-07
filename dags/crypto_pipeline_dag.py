@@ -13,14 +13,14 @@ import json
 from datetime import datetime, timedelta
 from typing import Dict, List, Any
 
+import pendulum
+
 from airflow import DAG
 from airflow.decorators import task
-from airflow.operators.python import PythonOperator
-from airflow.operators.bash import BashOperator
-from airflow.utils.dates import days_ago
 from airflow.utils.task_group import TaskGroup
 from airflow.utils.trigger_rule import TriggerRule
-from airflow.models import Variable
+# Pipeline counters go out over StatsD (crypto.* -> crypto_pipeline_*_total in Prometheus)
+from airflow.stats import Stats
 
 # Import custom utilities
 from utils.crypto_api import CryptoAPIClient
@@ -51,7 +51,8 @@ def send_failure_alert(context):
 default_args = {
     'owner': 'crypto-pipeline',
     'depends_on_past': False,
-    'start_date': days_ago(1),
+    # Fixed start date: a moving one (days_ago) confuses the scheduler. catchup=False means no backfill.
+    'start_date': pendulum.datetime(2026, 12, 1, tz='UTC'),
     'email_on_failure': False,  # no SMTP configured; alerts go through send_failure_alert
     'email_on_retry': False,
     'retries': 3,
@@ -65,7 +66,7 @@ dag = DAG(
     'crypto_data_pipeline',
     default_args=default_args,
     description='Complete crypto data pipeline with real-time and batch processing',
-    schedule_interval=timedelta(minutes=5),  # Run every 5 minutes
+    schedule=timedelta(minutes=5),  # Run every 5 minutes
     catchup=False,
     tags=['crypto', 'pipeline', 'streaming', 'batch'],
     max_active_runs=1,
@@ -93,7 +94,6 @@ def health_check():
     Perform health checks on all services
     """
     import requests
-    import socket
     from kafka import KafkaProducer
     
     services_status = {}
@@ -187,6 +187,8 @@ def validate_crypto_data(fetched: Dict[str, Any], data_interval_end=None):
 
     valid, rejected = split_valid(records, snapshot_ts)
     missing_ids = sorted(set(fetched['requested_ids']) - {r['id'] for r in records})
+    Stats.incr('crypto.records_valid', len(valid))
+    Stats.incr('crypto.records_rejected', len(rejected))
 
     for item in rejected:
         print(f"REJECTED {item['record'].get('symbol')}: {'; '.join(item['problems'])}")
@@ -243,7 +245,6 @@ def send_to_kafka(crypto_data: List[Dict[str, Any]]):
     Send crypto data to Kafka for streaming processing
     """
     from kafka import KafkaProducer
-    import time
     
     producer = KafkaProducer(
         bootstrap_servers=[KAFKA_BOOTSTRAP_SERVERS],
@@ -290,6 +291,7 @@ def send_to_kafka(crypto_data: List[Dict[str, Any]]):
     producer.close()
 
     print(f"Successfully sent {sent_count}/{len(crypto_data)} messages to Kafka")
+    Stats.incr('crypto.kafka_messages_sent', sent_count)
 
     # Kafka is the only way into MongoDB (via stream_consumer), so a dropped message is lost data.
     # Failing makes Airflow retry; the consumer's upserts make re-sent messages harmless.
@@ -323,7 +325,7 @@ def get_nifi_access_token():
         
         if response.status_code in [200, 201]:
             token = response.text.strip()
-            print(f"Successfully retrieved NiFi token")
+            print("Successfully retrieved NiFi token")
             return token
         else:
             raise Exception(f"Failed to get NiFi token: {response.status_code}")
@@ -393,6 +395,7 @@ def process_batch_data(crypto_data: List[Dict[str, Any]], data_interval_end=None
         raise Exception(f"Failed to upload {s3_key} to S3; see the errors above")
 
     print(f"Uploaded {len(batch_data)} records to S3: {s3_key}")
+    Stats.incr('crypto.lake_records_written', len(batch_data))
     return {"status": "success", "s3_key": s3_key, "record_count": len(batch_data)}
 
 @task

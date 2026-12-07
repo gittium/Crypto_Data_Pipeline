@@ -1,589 +1,265 @@
 {
-  "dashboard": {
-    "id": null,
-    "title": "Crypto Data Pipeline - MVP Dashboard",
-    "description": "Real-time cryptocurrency data pipeline monitoring",
-    "tags": ["crypto", "pipeline", "mvp"],
-    "timezone": "browser",
-    "editable": true,
-    "graphTooltip": 1,
-    "time": {
-      "from": "now-1h",
-      "to": "now"
+  "uid": "crypto-pipeline",
+  "title": "Crypto Data Pipeline",
+  "description": "Health of the crypto pipeline: freshness, data quality, Airflow runs, the Kafka -> MongoDB stream consumer, and storage. Every panel reads from Prometheus.",
+  "tags": ["crypto", "pipeline", "airflow", "kafka"],
+  "timezone": "browser",
+  "schemaVersion": 38,
+  "version": 1,
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "links": [
+    { "title": "Airflow", "type": "link", "url": "http://localhost:8080", "targetBlank": true, "icon": "external link" },
+    { "title": "Kafka UI", "type": "link", "url": "http://localhost:8081", "targetBlank": true, "icon": "external link" },
+    { "title": "MinIO console", "type": "link", "url": "http://localhost:9001", "targetBlank": true, "icon": "external link" },
+    { "title": "Prometheus", "type": "link", "url": "http://localhost:9090", "targetBlank": true, "icon": "external link" }
+  ],
+  "panels": [
+    {
+      "type": "row", "title": "Pipeline health", "collapsed": false, "id": 1, "panels": [],
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
     },
-    "timepicker": {
-      "refresh_intervals": ["5s", "10s", "30s", "1m", "5m", "15m", "30m", "1h"],
-      "time_options": ["5m", "15m", "1h", "6h", "12h", "24h", "2d", "7d", "30d"]
-    },
-    "refresh": "30s",
-    "schemaVersion": 27,
-    "version": 1,
-    "panels": [
-      {
-        "id": 1,
-        "title": "Pipeline Health Status",
-        "type": "stat",
-        "targets": [
-          {
-            "expr": "up{job=\"airflow\"}",
-            "refId": "A",
-            "datasource": "Prometheus"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "color": {
-              "mode": "thresholds"
-            },
-            "mappings": [
-              {
-                "options": {
-                  "0": {
-                    "text": "DOWN",
-                    "color": "red"
-                  },
-                  "1": {
-                    "text": "UP",
-                    "color": "green"
-                  }
-                },
-                "type": "value"
-              }
-            ],
-            "thresholds": {
-              "steps": [
-                {
-                  "color": "red",
-                  "value": null
-                },
-                {
-                  "color": "green",
-                  "value": 1
-                }
-              ]
-            },
-            "unit": "none"
-          }
+    {
+      "type": "stat", "id": 2, "title": "Data freshness",
+      "description": "Time since the newest price snapshot reached MongoDB. The DAG runs every 5 minutes, so more than 10 minutes means the pipeline is stuck.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "instant": true,
+          "expr": "time() - max(crypto_consumer_last_snapshot_timestamp_seconds)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "decimals": 0, "noValue": "no data yet",
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [
+            { "color": "green", "value": null }, { "color": "orange", "value": 600 }, { "color": "red", "value": 900 } ] }
         },
-        "gridPos": {
-          "h": 8,
-          "w": 6,
-          "x": 0,
-          "y": 0
-        },
-        "options": {
-          "colorMode": "background",
-          "graphMode": "none",
-          "justifyMode": "center",
-          "orientation": "auto",
-          "reduceOptions": {
-            "values": false,
-            "calcs": ["lastNotNull"],
-            "fields": ""
-          },
-          "textMode": "auto"
-        }
+        "overrides": []
       },
-      {
-        "id": 2,
-        "title": "Latest Crypto Prices (Top 10)",
-        "type": "table",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "latest_crypto_prices",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$sort": {
-                  "market_cap_rank": 1
-                }
-              },
-              {
-                "$limit": 10
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "symbol": 1,
-                  "name": 1,
-                  "current_price_usd": 1,
-                  "price_change_percentage_24h": 1,
-                  "market_cap_rank": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "custom": {
-              "align": "auto",
-              "displayMode": "auto"
-            },
-            "mappings": [],
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "green",
-                  "value": null
-                },
-                {
-                  "color": "red",
-                  "value": 80
-                }
-              ]
-            }
-          },
-          "overrides": [
-            {
-              "matcher": {
-                "id": "byName",
-                "options": "current_price_usd"
-              },
-              "properties": [
-                {
-                  "id": "unit",
-                  "value": "currencyUSD"
-                },
-                {
-                  "id": "decimals",
-                  "value": 2
-                }
-              ]
-            },
-            {
-              "matcher": {
-                "id": "byName",
-                "options": "price_change_percentage_24h"
-              },
-              "properties": [
-                {
-                  "id": "unit",
-                  "value": "percent"
-                },
-                {
-                  "id": "custom.cellOptions",
-                  "value": {
-                    "type": "color-background"
-                  }
-                },
-                {
-                  "id": "thresholds",
-                  "value": {
-                    "mode": "absolute",
-                    "steps": [
-                      {
-                        "color": "red",
-                        "value": null
-                      },
-                      {
-                        "color": "green",
-                        "value": 0
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-          ]
-        },
-        "gridPos": {
-          "h": 8,
-          "w": 18,
-          "x": 6,
-          "y": 0
-        },
-        "options": {
-          "showHeader": true,
-          "sortBy": [
-            {
-              "desc": false,
-              "displayName": "market_cap_rank"
-            }
-          ]
-        }
-      },
-      {
-        "id": 3,
-        "title": "Total Market Cap (USD)",
-        "type": "stat",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "market_data",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$sort": {
-                  "fetch_timestamp": -1
-                }
-              },
-              {
-                "$limit": 1
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "total_market_cap_usd": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "color": {
-              "mode": "thresholds"
-            },
-            "mappings": [],
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "green",
-                  "value": null
-                }
-              ]
-            },
-            "unit": "currencyUSD"
-          }
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 8,
-          "x": 0,
-          "y": 8
-        },
-        "options": {
-          "colorMode": "value",
-          "graphMode": "area",
-          "justifyMode": "auto",
-          "orientation": "auto",
-          "reduceOptions": {
-            "values": false,
-            "calcs": ["lastNotNull"],
-            "fields": ""
-          },
-          "textMode": "auto"
-        }
-      },
-      {
-        "id": 4,
-        "title": "Bitcoin Dominance",
-        "type": "gauge",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "market_data",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$sort": {
-                  "fetch_timestamp": -1
-                }
-              },
-              {
-                "$limit": 1
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "bitcoin_dominance_percentage": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "color": {
-              "mode": "thresholds"
-            },
-            "mappings": [],
-            "max": 100,
-            "min": 0,
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "red",
-                  "value": null
-                },
-                {
-                  "color": "yellow",
-                  "value": 40
-                },
-                {
-                  "color": "green",
-                  "value": 50
-                }
-              ]
-            },
-            "unit": "percent"
-          }
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 8,
-          "x": 8,
-          "y": 8
-        },
-        "options": {
-          "orientation": "auto",
-          "reduceOptions": {
-            "values": false,
-            "calcs": ["lastNotNull"],
-            "fields": ""
-          },
-          "showThresholdLabels": false,
-          "showThresholdMarkers": true
-        }
-      },
-      {
-        "id": 5,
-        "title": "Pipeline Processing Rate",
-        "type": "stat",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "pipeline_metrics",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$sort": {
-                  "pipeline_run_timestamp": -1
-                }
-              },
-              {
-                "$limit": 1
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "pipeline_success_rate": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "color": {
-              "mode": "thresholds"
-            },
-            "mappings": [],
-            "max": 100,
-            "min": 0,
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "red",
-                  "value": null
-                },
-                {
-                  "color": "yellow",
-                  "value": 80
-                },
-                {
-                  "color": "green",
-                  "value": 95
-                }
-              ]
-            },
-            "unit": "percent"
-          }
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 8,
-          "x": 16,
-          "y": 8
-        },
-        "options": {
-          "colorMode": "background",
-          "graphMode": "none",
-          "justifyMode": "center",
-          "orientation": "auto",
-          "reduceOptions": {
-            "values": false,
-            "calcs": ["lastNotNull"],
-            "fields": ""
-          },
-          "textMode": "auto"
-        }
-      },
-      {
-        "id": 6,
-        "title": "Top Price Movers (24h)",
-        "type": "table",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "top_movers_24h",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$limit": 5
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "symbol": 1,
-                  "name": 1,
-                  "current_price_usd": 1,
-                  "price_change_percentage_24h": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "custom": {
-              "align": "auto",
-              "displayMode": "auto"
-            },
-            "mappings": [],
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "green",
-                  "value": null
-                }
-              ]
-            }
-          },
-          "overrides": [
-            {
-              "matcher": {
-                "id": "byName",
-                "options": "price_change_percentage_24h"
-              },
-              "properties": [
-                {
-                  "id": "unit",
-                  "value": "percent"
-                },
-                {
-                  "id": "custom.cellOptions",
-                  "value": {
-                    "type": "color-background"
-                  }
-                },
-                {
-                  "id": "thresholds",
-                  "value": {
-                    "mode": "absolute",
-                    "steps": [
-                      {
-                        "color": "red",
-                        "value": null
-                      },
-                      {
-                        "color": "green",
-                        "value": 0
-                      }
-                    ]
-                  }
-                }
-              ]
-            }
-          ]
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 12,
-          "x": 0,
-          "y": 14
-        },
-        "options": {
-          "showHeader": true
-        }
-      },
-      {
-        "id": 7,
-        "title": "Data Processing Timeline",
-        "type": "table",
-        "datasource": "MongoDB",
-        "targets": [
-          {
-            "collection": "pipeline_metrics",
-            "aggregate": [
-              {
-                "$match": {}
-              },
-              {
-                "$sort": {
-                  "pipeline_run_timestamp": -1
-                }
-              },
-              {
-                "$limit": 10
-              },
-              {
-                "$project": {
-                  "_id": 0,
-                  "pipeline_run_timestamp": 1,
-                  "kafka_messages_sent": 1,
-                  "mongodb_records_processed": 1,
-                  "s3_records_uploaded": 1,
-                  "pipeline_success_rate": 1
-                }
-              }
-            ],
-            "refId": "A"
-          }
-        ],
-        "fieldConfig": {
-          "defaults": {
-            "custom": {
-              "align": "auto",
-              "displayMode": "auto"
-            },
-            "mappings": [],
-            "thresholds": {
-              "mode": "absolute",
-              "steps": [
-                {
-                  "color": "green",
-                  "value": null
-                }
-              ]
-            }
-          }
-        },
-        "gridPos": {
-          "h": 6,
-          "w": 12,
-          "x": 12,
-          "y": 14
-        },
-        "options": {
-          "showHeader": true
-        }
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background", "graphMode": "none", "justifyMode": "center", "textMode": "value", "orientation": "auto"
       }
-    ]
-  },
-  "overwrite": true,
-  "folderId": 0,
-  "folderUid": ""
+    },
+    {
+      "type": "stat", "id": 3, "title": "Successful DAG runs (24h)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "instant": true,
+          "expr": "round(sum(increase(airflow_dagrun_duration_seconds_count{dag_id=\"crypto_data_pipeline\", state=\"success\"}[24h]))) or vector(0)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "blue", "value": null } ] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value", "graphMode": "none", "justifyMode": "center", "textMode": "value", "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat", "id": 4, "title": "Failed task runs (24h)",
+      "description": "Task attempts that ended in failure, including attempts that later succeeded on retry.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 1 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "instant": true,
+          "expr": "round(sum(increase(airflow_task_finish_total{dag_id=\"crypto_data_pipeline\", state=\"failed\"}[24h]))) or vector(0)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background", "graphMode": "none", "justifyMode": "center", "textMode": "value", "orientation": "auto"
+      }
+    },
+    {
+      "type": "stat", "id": 5, "title": "Records rejected by data quality (24h)",
+      "description": "Records that failed the checks in validate_crypto_data. They are kept in the bucket under quarantine/ with the reasons.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 1 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "instant": true,
+          "expr": "round(sum(increase(crypto_pipeline_records_rejected_total[24h]))) or vector(0)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background", "graphMode": "none", "justifyMode": "center", "textMode": "value", "orientation": "auto"
+      }
+    },
+    {
+      "type": "row", "title": "Data flow", "collapsed": false, "id": 6, "panels": [],
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 }
+    },
+    {
+      "type": "timeseries", "id": 7, "title": "Records per 5 minutes",
+      "description": "Valid and rejected records from the data quality check, and records the stream consumer wrote to MongoDB.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "valid",
+          "expr": "sum(increase(crypto_pipeline_records_valid_total[5m]))" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "rejected",
+          "expr": "sum(increase(crypto_pipeline_records_rejected_total[5m]))" },
+        { "refId": "C", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "written to MongoDB",
+          "expr": "sum(increase(crypto_consumer_messages_total{result=\"written\"}[5m]))" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+        },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "rejected" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } } ] }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "type": "timeseries", "id": 8, "title": "Stream consumer lag",
+      "description": "Kafka messages the Kafka -> MongoDB consumer has not read yet. Should drop back to 0 within seconds of each run.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "messages waiting",
+          "expr": "sum(crypto_consumer_lag_messages)" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "min": 0, "decimals": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "type": "row", "title": "Airflow", "collapsed": false, "id": 9, "panels": [],
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }
+    },
+    {
+      "type": "timeseries", "id": 10, "title": "DAG run duration",
+      "description": "Average duration of successful runs of crypto_data_pipeline over the last 15 minutes.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "average run",
+          "expr": "sum(rate(airflow_dagrun_duration_seconds_sum{dag_id=\"crypto_data_pipeline\", state=\"success\"}[15m])) / sum(rate(airflow_dagrun_duration_seconds_count{dag_id=\"crypto_data_pipeline\", state=\"success\"}[15m]))" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "type": "bargauge", "id": 11, "title": "Average task duration (last hour)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "instant": true, "legendFormat": "{{task_id}}",
+          "expr": "sort_desc(sum by (task_id) (increase(airflow_task_duration_seconds_sum{dag_id=\"crypto_data_pipeline\"}[1h])) / sum by (task_id) (increase(airflow_task_duration_seconds_count{dag_id=\"crypto_data_pipeline\"}[1h])))" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "decimals": 1, "min": 0,
+          "color": { "mode": "continuous-GrYlRd" },
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null } ] }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal", "displayMode": "gradient", "showUnfilled": true, "valueMode": "color",
+        "namePlacement": "auto", "minVizHeight": 10, "minVizWidth": 0,
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      }
+    },
+    {
+      "type": "row", "title": "Storage", "collapsed": false, "id": 12, "panels": [],
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }
+    },
+    {
+      "type": "timeseries", "id": 13, "title": "Documents in MongoDB crypto_prices",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 25 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "documents",
+          "expr": "sum(mongodb_collstats_storageStats_count{database=\"crypto_db\", collection=\"crypto_prices\"})" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "decimals": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "type": "timeseries", "id": 14, "title": "MongoDB operations per second",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 25 },
+      "targets": [
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" }, "legendFormat": "{{legacy_op_type}}",
+          "expr": "sum by (legacy_op_type) (rate(mongodb_ss_opcounters[5m]))" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops", "min": 0,
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    }
+  ]
 }
