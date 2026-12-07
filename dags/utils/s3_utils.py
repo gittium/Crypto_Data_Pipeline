@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 import boto3
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
+from botocore.config import Config
 from botocore.exceptions import ClientError, NoCredentialsError
 
 class S3Connector:
@@ -23,6 +24,8 @@ class S3Connector:
         self.aws_access_key = os.getenv('AWS_ACCESS_KEY_ID')
         self.aws_secret_key = os.getenv('AWS_SECRET_ACCESS_KEY')
         self.aws_region = os.getenv('AWS_DEFAULT_REGION', 'us-east-1')
+        # Set for local S3-compatible storage (MinIO), e.g. http://minio:9000; empty means real AWS S3
+        self.endpoint_url = os.getenv('AWS_S3_ENDPOINT_URL') or None
         self.bucket_name = os.getenv('AWS_S3_BUCKET_NAME')
         self.raw_prefix = os.getenv('AWS_S3_RAW_PREFIX', 'raw-data/')
         self.processed_prefix = os.getenv('AWS_S3_PROCESSED_PREFIX', 'processed-data/')
@@ -41,18 +44,23 @@ class S3Connector:
         Create and configure S3 client
         """
         try:
+            client_kwargs = {'region_name': self.aws_region}
+
+            if self.endpoint_url:
+                # Local S3-compatible storage: send requests to its address, and put the
+                # bucket in the path (http://minio:9000/bucket/key) instead of the host name
+                client_kwargs['endpoint_url'] = self.endpoint_url
+                client_kwargs['config'] = Config(s3={'addressing_style': 'path'})
+
             if self.aws_access_key and self.aws_secret_key:
-                s3_client = boto3.client(
-                    's3',
-                    aws_access_key_id=self.aws_access_key,
-                    aws_secret_access_key=self.aws_secret_key,
-                    region_name=self.aws_region
-                )
-            else:
-                # Use IAM role or environment credentials
-                s3_client = boto3.client('s3', region_name=self.aws_region)
-            
-            self.logger.info("S3 client created successfully")
+                client_kwargs['aws_access_key_id'] = self.aws_access_key
+                client_kwargs['aws_secret_access_key'] = self.aws_secret_key
+            # Otherwise boto3 falls back to an IAM role or other environment credentials
+
+            s3_client = boto3.client('s3', **client_kwargs)
+
+            target = self.endpoint_url or 'AWS S3'
+            self.logger.info(f"S3 client created successfully ({target})")
             return s3_client
             
         except NoCredentialsError:

@@ -18,6 +18,11 @@ x-airflow-common:
     - AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK=True
     # Installed at container start by the official image (quick-start only; bake a custom image for production)
     - _PIP_ADDITIONAL_REQUIREMENTS=pymongo==4.6.1 kafka-python==2.0.2 pyarrow
+    # Object storage: local MinIO by default. For real AWS S3, set AWS_S3_ENDPOINT_URL to empty in .env
+    - AWS_S3_ENDPOINT_URL=${AWS_S3_ENDPOINT_URL-http://minio:9000}
+    - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
+    - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
+    - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME:-crypto-data-lake}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./data:/opt/airflow/data
@@ -55,9 +60,12 @@ services:
         airflow db migrate
         airflow users create --username admin --firstname Admin --lastname User --role Admin \
           --email admin@crypto-pipeline.local --password admin || echo "admin user already exists"
+        python /opt/airflow/scripts/create_bucket.py
     depends_on:
       postgres-airflow:
         condition: service_healthy
+      minio:
+        condition: service_started
 
   airflow-webserver:
     <<: *airflow-common
@@ -222,6 +230,24 @@ services:
       - '--collect-all'
       - '--compatible-mode'
 
+  # ----------------- OBJECT STORAGE (local S3) -----------------
+  # The official minio/minio image is no longer published (MinIO's community edition went
+  # source-only in 2025). Chainguard rebuilds MinIO from source with security patches.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio_data:/data
+    networks:
+      - crypto_network
+
   # ----------------- MONITORING -----------------
   prometheus:
     image: prom/prometheus:v2.45.0
@@ -349,6 +375,7 @@ volumes:
   zookeeper_data:
   prometheus_data:
   grafana_data:
+  minio_data:
 
 networks:
   crypto_network:

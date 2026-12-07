@@ -75,8 +75,10 @@ NIFI_USERNAME = os.getenv('NIFI_USERNAME', 'nifi')
 NIFI_PASSWORD = os.getenv('NIFI_PASSWORD', 'nifipassword')
 NIFI_PG_ID = os.getenv('NIFI_PG_ID_CRYPTO', '')
 NIFI_ENABLED = bool(NIFI_PG_ID) and NIFI_PG_ID != 'your_process_group_id_here'
-# The batch layer (S3 + Athena) is optional so the pipeline runs locally without AWS
+# The batch layer (S3 + Athena) is optional so the pipeline can run without any S3 storage
 S3_ENABLED = bool(os.getenv('AWS_S3_BUCKET_NAME'))
+# Athena only exists on real AWS; with local S3 (MinIO) the endpoint URL is set and we skip it
+ATHENA_ENABLED = S3_ENABLED and not os.getenv('AWS_S3_ENDPOINT_URL')
 
 @task
 def health_check():
@@ -384,7 +386,11 @@ def update_athena_tables():
     """
     import boto3
     from botocore.exceptions import ClientError
-    
+    from airflow.exceptions import AirflowSkipException
+
+    if not ATHENA_ENABLED:
+        raise AirflowSkipException("Athena needs real AWS S3; with local S3 (MinIO), query the Parquet files with DuckDB")
+
     try:
         athena_client = boto3.client('athena')
         
