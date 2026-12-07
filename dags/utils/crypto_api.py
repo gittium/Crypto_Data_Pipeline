@@ -15,8 +15,8 @@ import logging
 # and fail its schema validator, and give Parquet files inconsistent column types.
 FLOAT_FIELDS = (
     'current_price_usd', 'market_cap_usd', 'total_volume_usd', 'fully_diluted_valuation',
-    'high_24h', 'low_24h', 'price_change_24h', 'price_change_percentage_24h',
-    'price_change_percentage_7d', 'price_change_percentage_30d',
+    'high_24h', 'low_24h', 'price_change_24h', 'price_change_percentage_1h',
+    'price_change_percentage_24h', 'price_change_percentage_7d', 'price_change_percentage_30d',
     'market_cap_change_24h', 'market_cap_change_percentage_24h',
     'circulating_supply', 'total_supply', 'max_supply',
     'ath', 'ath_change_percentage', 'atl', 'atl_change_percentage',
@@ -32,6 +32,45 @@ def coerce_numeric_types(record: Dict[str, Any]) -> Dict[str, Any]:
     if record.get('sparkline_7d'):
         record['sparkline_7d'] = [float(p) for p in record['sparkline_7d'] if p is not None]
     return record
+
+
+def normalize_market_coin(coin: Dict[str, Any], fetched_at: str) -> Dict[str, Any]:
+    """Map one item of a CoinGecko /coins/markets response to the pipeline's record format."""
+    record = {
+        'id': coin.get('id'),
+        'symbol': (coin.get('symbol') or '').upper(),
+        'name': coin.get('name'),
+        'current_price_usd': coin.get('current_price'),
+        'market_cap_usd': coin.get('market_cap'),
+        'market_cap_rank': coin.get('market_cap_rank'),
+        'fully_diluted_valuation': coin.get('fully_diluted_valuation'),
+        'total_volume_usd': coin.get('total_volume'),
+        'high_24h': coin.get('high_24h'),
+        'low_24h': coin.get('low_24h'),
+        'price_change_24h': coin.get('price_change_24h'),
+        'price_change_percentage_1h': coin.get('price_change_percentage_1h_in_currency'),
+        'price_change_percentage_24h': coin.get('price_change_percentage_24h'),
+        'price_change_percentage_7d': coin.get('price_change_percentage_7d_in_currency'),
+        'price_change_percentage_30d': coin.get('price_change_percentage_30d_in_currency'),
+        'market_cap_change_24h': coin.get('market_cap_change_24h'),
+        'market_cap_change_percentage_24h': coin.get('market_cap_change_percentage_24h'),
+        'circulating_supply': coin.get('circulating_supply'),
+        'total_supply': coin.get('total_supply'),
+        'max_supply': coin.get('max_supply'),
+        'ath': coin.get('ath'),
+        'ath_change_percentage': coin.get('ath_change_percentage'),
+        'ath_date': coin.get('ath_date'),
+        'atl': coin.get('atl'),
+        'atl_change_percentage': coin.get('atl_change_percentage'),
+        'atl_date': coin.get('atl_date'),
+        'last_updated': coin.get('last_updated'),
+        'sparkline_7d': (coin.get('sparkline_in_7d') or {}).get('price', []),
+        'data_source': 'coingecko_markets',
+        'fetch_timestamp': fetched_at,
+    }
+    if record['current_price_usd'] and record['ath']:
+        record['distance_from_ath_percent'] = (record['ath'] - record['current_price_usd']) / record['ath'] * 100
+    return coerce_numeric_types(record)
 
 
 class CryptoAPIClient:
@@ -231,70 +270,30 @@ class CryptoAPIClient:
             self.logger.error(f"Error processing trending coins data: {str(e)}")
             return []
     
-    def get_multiple_coins_data(self, coin_ids: List[str]) -> List[Dict[str, Any]]:
+    def get_markets_raw(self, coin_ids: List[str]) -> Optional[List[Dict[str, Any]]]:
         """
-        Get data for multiple coins efficiently
+        Fetch all coins with one /coins/markets call (instead of one call per coin)
+        and return the response exactly as received.
         """
-        # CoinGecko supports bulk requests
-        ids_string = ','.join(coin_ids)
-        url = f"{self.base_url}/coins/markets"
         params = {
             'vs_currency': 'usd',
-            'ids': ids_string,
+            'ids': ','.join(coin_ids),
             'order': 'market_cap_desc',
             'per_page': len(coin_ids),
             'page': 1,
             'sparkline': 'true',
-            'price_change_percentage': '1h,24h,7d,30d'
+            'price_change_percentage': '1h,24h,7d,30d',
         }
-        
-        data = self._make_request(url, params)
-        
-        if not data:
-            return []
-        
-        normalized_data = []
-        
-        try:
-            for coin in data:
-                normalized_coin = {
-                    'id': coin.get('id'),
-                    'symbol': coin.get('symbol', '').upper(),
-                    'name': coin.get('name'),
-                    'current_price_usd': coin.get('current_price'),
-                    'market_cap_usd': coin.get('market_cap'),
-                    'market_cap_rank': coin.get('market_cap_rank'),
-                    'fully_diluted_valuation': coin.get('fully_diluted_valuation'),
-                    'total_volume_usd': coin.get('total_volume'),
-                    'high_24h': coin.get('high_24h'),
-                    'low_24h': coin.get('low_24h'),
-                    'price_change_24h': coin.get('price_change_24h'),
-                    'price_change_percentage_24h': coin.get('price_change_percentage_24h'),
-                    'price_change_percentage_7d': coin.get('price_change_percentage_7d_in_currency'),
-                    'price_change_percentage_30d': coin.get('price_change_percentage_30d_in_currency'),
-                    'market_cap_change_24h': coin.get('market_cap_change_24h'),
-                    'market_cap_change_percentage_24h': coin.get('market_cap_change_percentage_24h'),
-                    'circulating_supply': coin.get('circulating_supply'),
-                    'total_supply': coin.get('total_supply'),
-                    'max_supply': coin.get('max_supply'),
-                    'ath': coin.get('ath'),
-                    'ath_change_percentage': coin.get('ath_change_percentage'),
-                    'ath_date': coin.get('ath_date'),
-                    'atl': coin.get('atl'),
-                    'atl_change_percentage': coin.get('atl_change_percentage'),
-                    'atl_date': coin.get('atl_date'),
-                    'last_updated': coin.get('last_updated'),
-                    'sparkline_7d': coin.get('sparkline_in_7d', {}).get('price', []),
-                    'data_source': 'coingecko_markets',
-                    'fetch_timestamp': datetime.utcnow().isoformat(),
-                }
-                normalized_data.append(coerce_numeric_types(normalized_coin))
-            
-            return normalized_data
-            
-        except Exception as e:
-            self.logger.error(f"Error processing multiple coins data: {str(e)}")
-            return []
+        data = self._make_request(f"{self.base_url}/coins/markets", params)
+        return data if isinstance(data, list) else None
+
+    def get_multiple_coins_data(self, coin_ids: List[str]) -> List[Dict[str, Any]]:
+        """
+        Get normalized data for multiple coins with one bulk request
+        """
+        fetched_at = datetime.utcnow().isoformat()
+        coins = self.get_markets_raw(coin_ids) or []
+        return [normalize_market_coin(coin, fetched_at) for coin in coins]
     
     def get_fear_greed_index(self) -> Optional[Dict[str, Any]]:
         """

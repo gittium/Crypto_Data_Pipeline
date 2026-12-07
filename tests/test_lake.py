@@ -17,6 +17,12 @@ def test_keys_come_from_the_snapshot_time():
         'silver/crypto_prices/year=2026/month=12/day=7/hour=16/prices_20261207_163500.parquet'
     )
     assert lake.gold_hourly_key(ts) == 'gold/hourly_prices/year=2026/month=12/day=7/hour=16/hourly_prices.parquet'
+    assert lake.bronze_markets_key(ts) == (
+        'bronze/coingecko_markets/year=2026/month=12/day=7/hour=16/markets_20261207_163500.json'
+    )
+    assert lake.quarantine_key(ts) == (
+        'quarantine/crypto_prices/year=2026/month=12/day=7/hour=16/rejected_20261207_163500.json'
+    )
 
 
 def test_to_utc_naive_converts_aware_times():

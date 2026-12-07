@@ -3,8 +3,10 @@ Data lake layout and DuckDB transforms.
 
 The bucket is split into layers (the "medallion" pattern):
 
-  silver/crypto_prices/<partition>/prices_<ts>.parquet   validated, typed records; one file per pipeline run
-  gold/hourly_prices/<partition>/hourly_prices.parquet   per-coin hourly summary, rebuilt by DuckDB on every run
+  bronze/coingecko_markets/<partition>/markets_<ts>.json   raw API response, exactly as received
+  silver/crypto_prices/<partition>/prices_<ts>.parquet     validated, typed records; one file per pipeline run
+  gold/hourly_prices/<partition>/hourly_prices.parquet     per-coin hourly summary, rebuilt by DuckDB on every run
+  quarantine/crypto_prices/<partition>/rejected_<ts>.json  records that failed data quality checks, with reasons
 
 <partition> is year=YYYY/month=M/day=D/hour=H (Hive style), so query engines such as
 DuckDB and Athena read only the folders a query needs. File names come from the run's
@@ -16,8 +18,10 @@ import os
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
+BRONZE_MARKETS_PREFIX = 'bronze/coingecko_markets'
 SILVER_PRICES_PREFIX = 'silver/crypto_prices'
 GOLD_HOURLY_PREFIX = 'gold/hourly_prices'
+QUARANTINE_PREFIX = 'quarantine/crypto_prices'
 
 
 def to_utc_naive(ts: datetime) -> datetime:
@@ -30,6 +34,14 @@ def to_utc_naive(ts: datetime) -> datetime:
 def partition_path(ts: datetime) -> str:
     """Hive-style partition folders. Unpadded numbers match the Athena partition projection ('M', 'd', 'H')."""
     return f"year={ts.year}/month={ts.month}/day={ts.day}/hour={ts.hour}"
+
+
+def bronze_markets_key(snapshot_ts: datetime) -> str:
+    return f"{BRONZE_MARKETS_PREFIX}/{partition_path(snapshot_ts)}/markets_{snapshot_ts:%Y%m%d_%H%M%S}.json"
+
+
+def quarantine_key(snapshot_ts: datetime) -> str:
+    return f"{QUARANTINE_PREFIX}/{partition_path(snapshot_ts)}/rejected_{snapshot_ts:%Y%m%d_%H%M%S}.json"
 
 
 def silver_prices_key(snapshot_ts: datetime) -> str:

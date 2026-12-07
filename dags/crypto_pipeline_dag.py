@@ -79,6 +79,8 @@ NIFI_ENABLED = bool(NIFI_PG_ID) and NIFI_PG_ID != 'your_process_group_id_here'
 S3_ENABLED = bool(os.getenv('AWS_S3_BUCKET_NAME'))
 # Athena only exists on real AWS; with local S3 (MinIO) the endpoint URL is set and we skip it
 ATHENA_ENABLED = S3_ENABLED and not os.getenv('AWS_S3_ENDPOINT_URL')
+# Data quality gate: fail the run when more than this share of records is rejected
+DQ_MAX_REJECT_RATIO = float(os.getenv('DQ_MAX_REJECT_RATIO', '0.5'))
 
 @task
 def health_check():
@@ -102,13 +104,16 @@ def health_check():
     except Exception as e:
         services_status['kafka'] = f'unhealthy: {str(e)}'
     
-    # Check NiFi
-    try:
-        response = requests.get(f"{NIFI_BASE_URL}/nifi-api/system-diagnostics", 
-                              verify=False, timeout=10)
-        services_status['nifi'] = 'healthy' if response.status_code in [200, 401] else 'unhealthy'
-    except Exception as e:
-        services_status['nifi'] = f'unhealthy: {str(e)}'
+    # Check NiFi (optional; only when the integration is configured)
+    if NIFI_ENABLED:
+        try:
+            response = requests.get(f"{NIFI_BASE_URL}/nifi-api/system-diagnostics",
+                                    verify=False, timeout=10)
+            services_status['nifi'] = 'healthy' if response.status_code in [200, 401] else 'unhealthy'
+        except Exception as e:
+            services_status['nifi'] = f'unhealthy: {str(e)}'
+    else:
+        services_status['nifi'] = 'disabled'
     
     # Check MongoDB
     try:
@@ -139,41 +144,93 @@ def health_check():
     return services_status
 
 @task
-def fetch_crypto_data(data_interval_end=None):
+def fetch_crypto_data():
     """
-    Fetch cryptocurrency data from multiple APIs
+    Fetch all coins with one bulk call to CoinGecko /coins/markets.
+    Returns the raw response: it is validated downstream and kept as-is in the bronze layer.
     """
+    coin_ids = [c.strip() for c in os.getenv('CRYPTO_SYMBOLS', 'bitcoin,ethereum,cardano').split(',') if c.strip()]
+
+    fetched_at = datetime.utcnow().isoformat()
+    coins = CryptoAPIClient().get_markets_raw(coin_ids)
+    if not coins:
+        raise Exception("CoinGecko /coins/markets returned no data; see the errors above")
+
+    print(f"Fetched {len(coins)} of {len(coin_ids)} requested coins in one API call")
+    return {'fetched_at': fetched_at, 'requested_ids': coin_ids, 'coins': coins}
+
+@task(multiple_outputs=True)
+def validate_crypto_data(fetched: Dict[str, Any], data_interval_end=None):
+    """
+    Normalize the raw response and run data quality checks. Valid records continue to
+    Kafka and the lake; rejected ones are quarantined with their reasons.
+    Fails the run (without retries) when too many records are bad.
+    """
+    from airflow.exceptions import AirflowFailException
     from utils import lake
+    from utils.crypto_api import normalize_market_coin
+    from utils.data_quality import split_valid
 
     # The run's data interval end identifies this snapshot in every sink, so re-runs are idempotent
-    snapshot_ts = lake.to_utc_naive(data_interval_end).isoformat()
-    crypto_client = CryptoAPIClient()
-    
-    # Get list of cryptocurrencies to fetch
-    crypto_symbols = os.getenv('CRYPTO_SYMBOLS', 'bitcoin,ethereum,cardano').split(',')
-    
-    all_crypto_data = []
-    
-    for symbol in crypto_symbols:
-        try:
-            # Fetch from CoinGecko
-            data = crypto_client.get_coin_data(symbol.strip())
-            if data:
-                data['snapshot_ts'] = snapshot_ts
-                all_crypto_data.append(data)
-                print(f"Successfully fetched data for {symbol}")
-            else:
-                print(f"No data returned for {symbol}")
-                
-        except Exception as e:
-            print(f"Error fetching data for {symbol}: {str(e)}")
-            continue
-    
-    if not all_crypto_data:
-        raise Exception("No crypto data was successfully fetched")
-    
-    print(f"Total crypto data points fetched: {len(all_crypto_data)}")
-    return all_crypto_data
+    snapshot_ts = lake.to_utc_naive(data_interval_end)
+
+    records = []
+    for coin in fetched['coins']:
+        record = normalize_market_coin(coin, fetched['fetched_at'])
+        record['snapshot_ts'] = snapshot_ts.isoformat()
+        records.append(record)
+
+    valid, rejected = split_valid(records, snapshot_ts)
+    missing_ids = sorted(set(fetched['requested_ids']) - {r['id'] for r in records})
+
+    for item in rejected:
+        print(f"REJECTED {item['record'].get('symbol')}: {'; '.join(item['problems'])}")
+    if missing_ids:
+        print(f"WARNING: the API returned no data for: {', '.join(missing_ids)}")
+
+    if rejected and S3_ENABLED:
+        key = lake.quarantine_key(snapshot_ts)
+        if not S3Connector().upload_json_data(rejected, key):
+            raise Exception(f"Failed to write the quarantine file {key}; see the errors above")
+        print(f"Quarantined {len(rejected)} records to {key}")
+
+    report = {
+        'records_received': len(records),
+        'records_valid': len(valid),
+        'records_rejected': len(rejected),
+        'missing_ids': missing_ids,
+    }
+    print(f"Data quality report: {report}")
+
+    reject_ratio = len(rejected) / len(records) if records else 1.0
+    if not valid or reject_ratio > DQ_MAX_REJECT_RATIO:
+        # Retrying would re-check the same data, so fail straight away
+        raise AirflowFailException(
+            f"Data quality gate failed: {len(rejected)} of {len(records)} records rejected "
+            f"(limit {DQ_MAX_REJECT_RATIO:.0%})"
+        )
+
+    return {'records': valid, 'report': report}
+
+@task
+def save_raw_response(fetched: Dict[str, Any], data_interval_end=None):
+    """
+    Bronze layer: keep the API response exactly as received, before any cleaning,
+    so silver and gold can be rebuilt from it if the processing logic changes.
+    Runs even when validation fails, so a bad response can be inspected.
+    """
+    from airflow.exceptions import AirflowSkipException
+    from utils import lake
+
+    if not S3_ENABLED:
+        raise AirflowSkipException("AWS_S3_BUCKET_NAME not set; batch layer (S3) disabled")
+
+    key = lake.bronze_markets_key(lake.to_utc_naive(data_interval_end))
+    if not S3Connector().upload_json_data(fetched['coins'], key):
+        raise Exception(f"Failed to upload {key} to S3; see the errors above")
+
+    print(f"Saved the raw response ({len(fetched['coins'])} coins) to {key}")
+    return key
 
 @task
 def send_to_kafka(crypto_data: List[Dict[str, Any]]):
@@ -444,13 +501,17 @@ def update_athena_tables(data_interval_end=None):
 def generate_pipeline_metrics(
     kafka_sent_count: int,
     mongodb_processed_count: int,
-    s3_batch_result: Dict[str, Any]
+    s3_batch_result: Dict[str, Any],
+    dq_report: Dict[str, Any],
 ):
     """
     Generate and log pipeline metrics
     """
     metrics = {
         'pipeline_run_timestamp': datetime.utcnow().isoformat(),
+        'records_received': dq_report['records_received'],
+        'records_valid': dq_report['records_valid'],
+        'records_rejected': dq_report['records_rejected'],
         'kafka_messages_sent': kafka_sent_count,
         'mongodb_records_processed': mongodb_processed_count,
         's3_records_uploaded': s3_batch_result.get('record_count', 0) if s3_batch_result else 0,
@@ -522,17 +583,20 @@ with dag:
     with TaskGroup("data_ingestion") as data_ingestion_group:
         health_check_task = health_check()
         fetch_data_task = fetch_crypto_data()
+        validated = validate_crypto_data(fetch_data_task)
 
         health_check_task >> fetch_data_task
 
     with TaskGroup("streaming_processing") as streaming_group:
-        kafka_task = send_to_kafka(fetch_data_task)
-        realtime_processing_task = process_realtime_data(fetch_data_task)
+        kafka_task = send_to_kafka(validated['records'])
+        realtime_processing_task = process_realtime_data(validated['records'])
 
         kafka_task >> realtime_processing_task
 
     with TaskGroup("batch_processing") as batch_group:
-        batch_processing_task = process_batch_data(fetch_data_task)
+        # Bronze depends only on the fetch, so the raw response is kept even if validation fails
+        bronze_task = save_raw_response(fetch_data_task)
+        batch_processing_task = process_batch_data(validated['records'])
         hourly_summary_task = build_hourly_summary()
         athena_update_task = update_athena_tables()
 
@@ -546,12 +610,13 @@ with dag:
         metrics_task = generate_pipeline_metrics(
             kafka_task,
             realtime_processing_task,
-            batch_processing_task
+            batch_processing_task,
+            validated['report'],
         )
         cleanup_task = cleanup_old_data()
 
         metrics_task >> cleanup_task
 
-    # Set up task dependencies
-    data_ingestion_group >> [streaming_group, batch_group, nifi_group]
+    # Data dependencies above wire ingestion to the streaming and batch tasks
+    validated >> nifi_group
     [streaming_group, batch_group] >> monitoring_group
