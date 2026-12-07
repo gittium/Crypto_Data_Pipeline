@@ -1,0 +1,8 @@
+# Test dependencies, installed on top of the Airflow image the stack runs
+# (apache/airflow:2.8.1-python3.10), which already has pandas, pyarrow and boto3.
+# Run: see "Running the tests" in README.md
+pytest==8.3.5
+duckdb==1.5.6
+pymongo==4.6.1
+kafka-python==2.0.2
+prometheus-client==0.26.0

@@ -17,7 +17,7 @@ import os
 import signal
 import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 
 from kafka import KafkaConsumer
 from prometheus_client import Counter, Gauge, Histogram, start_http_server

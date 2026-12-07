@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ruff (rules in ruff.toml)
+        run: pipx run ruff==0.17.6 check .
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Unit tests and the DAG integrity test run inside the same Airflow image the stack uses
+      - name: Tests in the Airflow image
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo -e PYTHONDONTWRITEBYTECODE=1 \
+            apache/airflow:2.8.1-python3.10 \
+            bash -c "pip install --user --quiet -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider tests"
+
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Docker Compose file
+        run: docker compose config --quiet
+      - name: Prometheus config
+        run: |
+          docker run --rm --entrypoint promtool -v "$PWD/monitoring/prometheus:/cfg:ro" \
+            prom/prometheus:v2.45.0 check config /cfg/prometheus.yml
+      - name: Grafana dashboard is valid JSON
+        run: python3 -m json.tool monitoring/grafana/dashboards/crypto-pipeline-dashboard.json > /dev/null
+      - name: Stream consumer image builds
+        run: docker build -t stream-consumer stream_consumer
