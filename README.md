@@ -237,3 +237,7 @@ tests/                     unit tests and the DAG integrity test
 - **Packages install at container start.** The Airflow containers install their extra Python packages (`requirements.txt`) each time they start. That's fine locally; production would bake them into a custom image.
 - **Old Airflow and Python.** Airflow 2.8 and Python 3.10 are both past end of life. Moving to Airflow 3 is the natural next step.
 - **Third-party MinIO image.** MinIO stopped publishing community Docker images, so the stack uses Chainguard's build (`cgr.dev/chainguard/minio`). Any S3-compatible store would work, because the code only uses the S3 API.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
