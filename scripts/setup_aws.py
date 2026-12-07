@@ -75,7 +75,7 @@ class AWSSetup:
                     {
                         'ID': 'CryptoDataLifecycle',
                         'Status': 'Enabled',
-                        'Filter': {'Prefix': 'crypto-data/'},
+                        'Filter': {'Prefix': 'silver/crypto_prices/'},
                         'Transitions': [
                             {
                                 'Days': 30,
@@ -143,13 +143,13 @@ class AWSSetup:
                 symbol string,
                 name string,
                 current_price_usd double,
-                market_cap_usd bigint,
-                total_volume_usd bigint,
+                market_cap_usd double,
+                total_volume_usd double,
                 price_change_24h double,
                 price_change_percentage_24h double,
                 price_change_percentage_7d double,
                 price_change_percentage_30d double,
-                market_cap_rank int,
+                market_cap_rank bigint,
                 circulating_supply double,
                 total_supply double,
                 max_supply double,
@@ -158,6 +158,7 @@ class AWSSetup:
                 atl double,
                 atl_date timestamp,
                 last_updated timestamp,
+                snapshot_ts timestamp,
                 fetch_timestamp timestamp,
                 batch_timestamp timestamp,
                 data_source string,
@@ -165,9 +166,9 @@ class AWSSetup:
                 data_type string,
                 high_24h double,
                 low_24h double,
-                market_cap_change_24h bigint,
+                market_cap_change_24h double,
                 market_cap_change_percentage_24h double,
-                fully_diluted_valuation bigint,
+                fully_diluted_valuation double,
                 ath_change_percentage double,
                 atl_change_percentage double,
                 sparkline_7d array<double>,
@@ -183,7 +184,7 @@ class AWSSetup:
                 hour int
             )
             STORED AS PARQUET
-            LOCATION 's3://{self.bucket_name}/crypto-data/'
+            LOCATION 's3://{self.bucket_name}/silver/crypto_prices/'
             TBLPROPERTIES (
                 'projection.enabled'='true',
                 'projection.year.type'='integer',
@@ -198,7 +199,7 @@ class AWSSetup:
                 'projection.month.format'='M',
                 'projection.day.format'='d',
                 'projection.hour.format'='H',
-                'storage.location.template'='s3://{self.bucket_name}/crypto-data/year=${{year}}/month=${{month}}/day=${{day}}/hour=${{hour}}/',
+                'storage.location.template'='s3://{self.bucket_name}/silver/crypto_prices/year=${{year}}/month=${{month}}/day=${{day}}/hour=${{hour}}/',
                 'has_encrypted_data'='false'
             )
             """
@@ -352,7 +353,7 @@ class AWSSetup:
                 Targets={
                     'S3Targets': [
                         {
-                            'Path': f"s3://{self.bucket_name}/crypto-data/"
+                            'Path': f"s3://{self.bucket_name}/silver/crypto_prices/"
                         }
                     ]
                 },

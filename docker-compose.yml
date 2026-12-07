@@ -1,8 +1,13 @@
-version: '3.8'
+# Core stack:     docker compose up -d
+# With NiFi:      docker compose --profile nifi up -d
+# Everything:     docker compose --profile nifi --profile extras up -d
 
 x-airflow-common:
   &airflow-common
   image: apache/airflow:2.8.1-python3.10
+  env_file:
+    - path: .env
+      required: false
   environment:
     - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow:5432/airflow
     - AIRFLOW__CORE__EXECUTOR=LocalExecutor
@@ -10,16 +15,27 @@ x-airflow-common:
     - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
     - AIRFLOW__API__AUTH_BACKENDS=airflow.api.auth.backend.basic_auth
     - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=True
-    - "PIP_ADDITIONAL_PACKAGES=apache-airflow-providers-http apache-airflow-providers-amazon apache-airflow-providers-mongo pymongo kafka-python requests boto3 pandas pyarrow"
+    - AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK=True
+    # Airflow metrics (run and task durations, failures, pipeline counters) -> statsd-exporter -> Prometheus
+    - AIRFLOW__METRICS__STATSD_ON=True
+    - AIRFLOW__METRICS__STATSD_HOST=statsd-exporter
+    - AIRFLOW__METRICS__STATSD_PORT=9125
+    - AIRFLOW__METRICS__STATSD_PREFIX=airflow
+    # Installed at container start by the official image (quick-start only; bake a custom image for production)
+    # duckdb 1.5.x is the newest line that supports this image's Python 3.10
+    # Same list as requirements.txt; the image already has pandas, pyarrow and boto3
+    - _PIP_ADDITIONAL_REQUIREMENTS=pymongo==4.6.1 kafka-python==2.0.2 duckdb==1.5.6
+    # Object storage: local MinIO by default. For real AWS S3, set AWS_S3_ENDPOINT_URL to empty in .env
+    - AWS_S3_ENDPOINT_URL=${AWS_S3_ENDPOINT_URL-http://minio:9000}
+    - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-minioadmin}
+    - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-minioadmin}
+    - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME:-crypto-data-lake}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./data:/opt/airflow/data
     - ./scripts:/opt/airflow/scripts
-    - ./.env:/opt/airflow/.env
   networks:
     - crypto_network
-  depends_on:
-    - postgres-airflow
 
 services:
   # ----------------- AIRFLOW SERVICES -----------------
@@ -40,59 +56,63 @@ services:
       retries: 5
       start_period: 5s
 
-  airflow-webserver:
-    <<: *airflow-common
-    container_name: airflow-webserver
-    depends_on:
-      postgres-airflow:
-        condition: service_healthy
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./data:/opt/airflow/data
-      - ./scripts:/opt/airflow/scripts
-      - ./.env:/opt/airflow/.env
-    command: webserver
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-
-  airflow-scheduler:
-    <<: *airflow-common
-    container_name: airflow-scheduler
-    depends_on:
-      airflow-webserver:
-        condition: service_healthy
-    command: scheduler
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
-
   airflow-init:
     <<: *airflow-common
     container_name: airflow-init
     entrypoint: /bin/bash -c
     command:
       - |
+        set -e
         mkdir -p /opt/airflow/data/raw /opt/airflow/data/processed /opt/airflow/data/logs
-        chown -R airflow:airflow /opt/airflow/data
-        airflow db init
-        airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@crypto-pipeline.com --password admin
+        airflow db migrate
+        airflow users create --username admin --firstname Admin --lastname User --role Admin \
+          --email admin@crypto-pipeline.local --password admin || echo "admin user already exists"
+        python /opt/airflow/scripts/create_bucket.py
     depends_on:
       postgres-airflow:
         condition: service_healthy
+      minio:
+        condition: service_started
 
-  # ----------------- NIFI SERVICE -----------------
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    command: webserver
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ----------------- NIFI SERVICE (optional: --profile nifi) -----------------
   nifi:
     image: apache/nifi:1.25.0
     container_name: nifi
+    profiles: ["nifi"]
     ports:
       - "8443:8443"
     environment:
@@ -102,14 +122,14 @@ services:
       - NIFI_WEB_PROXY_HOST=nifi:8443
       - NIFI_SENSITIVE_PROPS_KEY=nifipassword
     volumes:
-      - ./nifi_data/input:/opt/nifi/input_data
-      - ./nifi_data/drivers:/opt/nifi/drivers
-      - ./nifi_data/database_repository:/opt/nifi/nifi-current/database_repository
-      - ./nifi_data/flowfile_repository:/opt/nifi/nifi-current/flowfile_repository
-      - ./nifi_data/content_repository:/opt/nifi/nifi-current/content_repository
-      - ./nifi_data/provenance_repository:/opt/nifi/nifi-current/provenance_repository
-      - ./nifi_data/conf:/opt/nifi/nifi-current/conf
-      - ./nifi_data/logs:/opt/nifi/nifi-current/logs
+      - ./data/input:/opt/nifi/input_data
+      - ./data/nifi_drivers:/opt/nifi/drivers
+      - ./data/database_repository:/opt/nifi/nifi-current/database_repository
+      - ./data/flowfile_repository:/opt/nifi/nifi-current/flowfile_repository
+      - ./data/content_repository:/opt/nifi/nifi-current/content_repository
+      - ./data/provenance_repository:/opt/nifi/nifi-current/provenance_repository
+      - ./data/conf:/opt/nifi/nifi-current/conf
+      - ./data/nifi_logs:/opt/nifi/nifi-current/logs
     networks:
       - crypto_network
     healthcheck:
@@ -127,7 +147,10 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
     volumes:
-      - zookeeper_data:/var/lib/zookeeper
+      # The image keeps its state in these two folders; a volume on the parent folder doesn't
+      # cover them, so ZooKeeper forgot the cluster on `docker compose down` and Kafka wouldn't start
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
     networks:
       - crypto_network
     healthcheck:
@@ -168,6 +191,37 @@ services:
       timeout: 10s
       retries: 3
 
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8081:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    networks:
+      - crypto_network
+
+  # ----------------- STREAM CONSUMER (Kafka -> MongoDB) -----------------
+  stream-consumer:
+    build: ./stream_consumer
+    container_name: stream-consumer
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_CRYPTO_RAW: ${KAFKA_TOPIC_CRYPTO_RAW:-crypto-raw-data}
+      MONGODB_URI: mongodb://${MONGODB_USERNAME:-crypto_user}:${MONGODB_PASSWORD:-crypto_password}@mongodb:27017/crypto_db?authSource=crypto_db
+    # Prometheus scrapes its metrics at stream-consumer:8000 inside the network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
   # ----------------- MONGODB -----------------
   mongodb:
     image: mongo:7.0
@@ -184,73 +238,14 @@ services:
     networks:
       - crypto_network
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 30s
       timeout: 10s
       retries: 3
 
-  # ----------------- MONITORING -----------------
-  grafana:
-    image: grafana/grafana:10.2.0
-    container_name: grafana
-    environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_INSTALL_PLUGINS=grafana-mongodb-datasource,simplejson-datasource,grafana-clock-panel
-      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/crypto-pipeline-dashboard.json
-      - GF_ANALYTICS_REPORTING_ENABLED=false
-      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
-    ports:
-      - "3000:3000"
-    volumes:
-      - grafana_data:/var/lib/grafana
-      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
-      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
-    networks:
-      - crypto_network
-    depends_on:
-      - prometheus
-      - mongodb
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-
-  # ----------------- ENHANCED PROMETHEUS FOR MVP -----------------
-  prometheus:
-    image: prom/prometheus:v2.45.0
-    container_name: prometheus
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
-      - ./monitoring/prometheus/rules:/etc/prometheus/rules
-      - prometheus_data:/prometheus
-    networks:
-      - crypto_network
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
-      - '--storage.tsdb.retention.time=30d'
-      - '--storage.tsdb.retention.size=10GB'
-      - '--web.enable-lifecycle'
-      - '--web.enable-admin-api'
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  # ----------------- MONGODB EXPORTER FOR METRICS -----------------
   mongodb-exporter:
     image: percona/mongodb_exporter:0.40.0
     container_name: mongodb-exporter
-    environment:
-      - MONGODB_URI=mongodb://crypto_user:crypto_password@mongodb:27017/crypto_db
     ports:
       - "9216:9216"
     networks:
@@ -258,14 +253,96 @@ services:
     depends_on:
       - mongodb
     command:
-      - '--mongodb.uri=mongodb://crypto_user:crypto_password@mongodb:27017/crypto_db'
+      # 'exporter' user (clusterMonitor role) is created by scripts/init-mongo.js
+      - '--mongodb.uri=mongodb://exporter:exporter_password@mongodb:27017/admin'
       - '--collect-all'
       - '--compatible-mode'
+      # Per-collection stats (document count etc.) for the collections the dashboard shows
+      - '--mongodb.collstats-colls=crypto_db.crypto_prices'
 
-  # ----------------- NODE EXPORTER FOR SYSTEM METRICS -----------------
+  # ----------------- OBJECT STORAGE (local S3) -----------------
+  # The official minio/minio image is no longer published (MinIO's community edition went
+  # source-only in 2025). Chainguard rebuilds MinIO from source with security patches.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio_data:/data
+    networks:
+      - crypto_network
+
+  # ----------------- MONITORING -----------------
+  # Receives Airflow's StatsD metrics and serves them to Prometheus on :9102
+  statsd-exporter:
+    image: prom/statsd-exporter:v0.31.0
+    container_name: statsd-exporter
+    command: ['--statsd.mapping-config=/etc/statsd/statsd_mapping.yml']
+    volumes:
+      - ./monitoring/statsd/statsd_mapping.yml:/etc/statsd/statsd_mapping.yml:ro
+    networks:
+      - crypto_network
+
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - crypto_network
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=30d'
+      - '--storage.tsdb.retention.size=10GB'
+      - '--web.enable-lifecycle'
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/crypto-pipeline-dashboard.json
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # datasources/ and dashboards/ (the provider config) are provisioned at startup
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    networks:
+      - crypto_network
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # ----------------- EXTRAS (optional: --profile extras) -----------------
   node-exporter:
     image: prom/node-exporter:v1.6.0
     container_name: node-exporter
+    profiles: ["extras"]
     ports:
       - "9100:9100"
     volumes:
@@ -280,12 +357,12 @@ services:
       - '--path.sysfs=/host/sys'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
 
-  # ----------------- CADVISOR FOR CONTAINER METRICS -----------------
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.47.0
     container_name: cadvisor
+    profiles: ["extras"]
     ports:
-      - "8080:8080"
+      - "8082:8080"   # 8080 is taken by the Airflow webserver
     volumes:
       - /:/rootfs:ro
       - /var/run:/var/run:ro
@@ -298,26 +375,10 @@ services:
     devices:
       - /dev/kmsg
 
-
-  # ----------------- KAFKA MANAGEMENT -----------------
-  kafka-ui:
-    image: provectuslabs/kafka-ui:latest
-    container_name: kafka-ui
-    depends_on:
-      - kafka
-    ports:
-      - "8081:8080"
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
-      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
-    networks:
-      - crypto_network
-
-  # ----------------- LEGACY DATA SOURCES (Optional) -----------------
   postgres-source:
     image: postgres:13
     container_name: postgres-source
+    profiles: ["extras"]
     environment:
       - POSTGRES_USER=source_user
       - POSTGRES_PASSWORD=source_password
@@ -332,6 +393,7 @@ services:
   mysql-source:
     image: mysql:8.0
     container_name: mysql-source
+    profiles: ["extras"]
     environment:
       - MYSQL_ROOT_PASSWORD=root_password
       - MYSQL_DATABASE=source_db
@@ -351,8 +413,10 @@ volumes:
   mongodb_data:
   kafka_data:
   zookeeper_data:
+  zookeeper_log:
   prometheus_data:
   grafana_data:
+  minio_data:
 
 networks:
   crypto_network:

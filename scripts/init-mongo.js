@@ -23,6 +23,21 @@ try {
     print('⚠️  User crypto_user might already exist:', error.message);
 }
 
+// Read-only monitoring user for percona/mongodb_exporter (needs server/cluster stats)
+try {
+    db.getSiblingDB('admin').createUser({
+        user: 'exporter',
+        pwd: 'exporter_password',
+        roles: [
+            { role: 'clusterMonitor', db: 'admin' },
+            { role: 'read', db: 'local' }
+        ]
+    });
+    print('✅ Created exporter user successfully');
+} catch (error) {
+    print('⚠️  User exporter might already exist:', error.message);
+}
+
 // Create collections with validation schemas
 try {
     // Crypto prices collection

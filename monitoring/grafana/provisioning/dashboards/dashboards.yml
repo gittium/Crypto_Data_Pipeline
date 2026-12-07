@@ -1,0 +1,10 @@
+apiVersion: 1
+
+# Load every dashboard JSON in /etc/grafana/dashboards (mounted from monitoring/grafana/dashboards)
+providers:
+  - name: crypto-pipeline
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

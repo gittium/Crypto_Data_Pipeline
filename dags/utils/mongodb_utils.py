@@ -6,7 +6,7 @@ Handles connections and operations with MongoDB for real-time data storage
 import os
 import logging
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Any
 from pymongo import MongoClient, ASCENDING, DESCENDING
 from pymongo.errors import ConnectionFailure, DuplicateKeyError, PyMongoError
 import certifi
@@ -22,7 +22,10 @@ class MongoDBConnector:
         self.username = os.getenv('MONGODB_USERNAME', 'crypto_user')
         self.password = os.getenv('MONGODB_PASSWORD', 'crypto_password')
         self.database_name = os.getenv('MONGODB_DATABASE', 'crypto_db')
-        self.auth_source = os.getenv('MONGODB_AUTH_SOURCE', 'admin')
+        # crypto_user is created in crypto_db by scripts/init-mongo.js
+        self.auth_source = os.getenv('MONGODB_AUTH_SOURCE', 'crypto_db')
+        # The local container has no TLS; enable for a managed cluster (e.g. Atlas)
+        self.use_tls = os.getenv('MONGODB_TLS', 'false').lower() == 'true'
         
         self.collection_prices = os.getenv('MONGODB_COLLECTION_PRICES', 'crypto_prices')
         self.collection_market_data = os.getenv('MONGODB_COLLECTION_MARKET_DATA', 'market_data')
@@ -48,13 +51,15 @@ class MongoDBConnector:
             else:
                 connection_string = f"mongodb://{self.host}:{self.port}/{self.database_name}"
             
+            tls_options = {'tls': True, 'tlsCAFile': certifi.where()} if self.use_tls else {}
+
             self.client = MongoClient(
                 connection_string,
                 serverSelectionTimeoutMS=5000,
                 connectTimeoutMS=10000,
                 socketTimeoutMS=10000,
                 maxPoolSize=10,
-                tlsCAFile=certifi.where()
+                **tls_options
             )
             
             # Test connection
@@ -97,12 +102,17 @@ class MongoDBConnector:
                 ('market_cap_rank', ASCENDING)
             ], name='market_cap_rank_idx')
             
-            # Unique index to prevent duplicates
+            # Unique index to prevent duplicates (same spec as scripts/init-mongo.js,
+            # otherwise MongoDB rejects it as a conflicting index with the same name)
             prices_collection.create_index([
                 ('symbol', ASCENDING),
                 ('fetch_timestamp', ASCENDING),
                 ('data_source', ASCENDING)
-            ], unique=True, name='unique_price_record_idx')
+            ], unique=True, name='unique_price_record_idx', partialFilterExpression={
+                'symbol': {'$exists': True},
+                'fetch_timestamp': {'$exists': True},
+                'data_source': {'$exists': True},
+            })
             
             # Market data collection indexes
             market_collection = self.db[self.collection_market_data]

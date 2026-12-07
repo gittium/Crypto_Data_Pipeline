@@ -1,0 +1,6 @@
+# Test dependencies, installed on top of the Airflow image the stack runs
+# (apache/airflow:2.8.1-python3.10). Run: see "Running the tests" in README.md
+-r requirements.txt
+pytest==8.3.5
+# for the stream consumer tests (the consumer's own image pins its versions in stream_consumer/)
+prometheus-client==0.26.0
